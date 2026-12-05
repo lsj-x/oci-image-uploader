@@ -41,12 +41,14 @@
           </div>
         </div>
 
-        <!-- 预览卡片 -->
-        <div v-if="preview.layerCount > 0" class="iu-preview">
+        <!-- 预览卡片：选好文件就显示，层数未知（如超大 .tar.gz）也照常显示 -->
+        <div v-if="preview.totalBytes > 0" class="iu-preview">
           <div class="iu-preview-row">
-            <span>📦 层数</span><b>{{ preview.layerCount }}</b>
-            <span class="iu-chip" :class="preview.needsCompress ? 'chip-warn' : 'chip-ok'">
-              {{ preview.needsCompress ? '需压缩' : '已压缩可直传' }}
+            <span>📦 层数</span>
+            <b v-if="preview.layerCount > 0">{{ preview.layerCount }}</b>
+            <b v-else class="iu-muted">未知</b>
+            <span class="iu-chip" :class="previewChipClass">
+              {{ previewChipText }}
             </span>
             <span v-if="preview.format !== 'unknown'" class="iu-chip chip-info">{{ preview.format }}</span>
           </div>
@@ -54,7 +56,10 @@
             <span>⏱ 预估</span><b>{{ estimateText }}</b>
             <span class="iu-muted">核 {{ compressWorkers }} · 并行 {{ uploadConcurrency }}</span>
           </div>
-          <div class="iu-preview-note">改核数/并行度会更新预估；上传后显示实际速率与剩余</div>
+          <div v-if="preview.isGzip && preview.layerCount === 0" class="iu-preview-note">
+            外层是 gzip 压缩，不整包解压无法统计层数；上传时会先解压再处理，耗时更长
+          </div>
+          <div v-else class="iu-preview-note">改核数/并行度会更新预估；上传后显示实际速率与剩余</div>
         </div>
         <div v-else-if="preview.probing" class="iu-preview iu-preview-pending">解析文件头部…</div>
 
@@ -273,11 +278,11 @@ function onFileChange(e) {
 }
 
 // 选文件后轻量解析预览 (层数 / 是否需压缩 / 预估时间)
-const preview = reactive({ layerCount: 0, needsCompress: false, totalBytes: 0, format: '', probing: false });
+const preview = reactive({ layerCount: 0, needsCompress: false, totalBytes: 0, format: '', isGzip: false, probing: false });
 let previewClient = null;
 async function probePreview(f) {
   preview.probing = true;
-  preview.layerCount = 0; preview.needsCompress = false; preview.format = '';
+  preview.layerCount = 0; preview.needsCompress = false; preview.format = ''; preview.isGzip = false; preview.totalBytes = 0;
   try {
     if (!previewClient || previewClient._previewBase !== props.baseUrl) {
       previewClient = new OciClient({ baseUrl: props.baseUrl });
@@ -287,6 +292,7 @@ async function probePreview(f) {
     preview.layerCount = r.layerCount;
     preview.needsCompress = r.needsCompress;
     preview.format = r.format;
+    preview.isGzip = !!r.isGzip;
     preview.totalBytes = r.totalBytes;
   } catch (err) {
     preview.totalBytes = f.size || 0;
@@ -294,6 +300,18 @@ async function probePreview(f) {
     preview.probing = false;
   }
 }
+
+const previewChipText = computed(() => {
+  if (preview.isGzip && preview.layerCount === 0) return '需先解压';
+  if (preview.format === 'unknown') return '格式未知';
+  return preview.needsCompress ? '需压缩' : '已压缩可直传';
+});
+
+const previewChipClass = computed(() => {
+  if (preview.isGzip && preview.layerCount === 0) return 'chip-warn';
+  if (preview.format === 'unknown') return 'chip-warn';
+  return preview.needsCompress ? 'chip-warn' : 'chip-ok';
+});
 
 // 预估时间 (秒): 基于总字节 + 压缩核数 + 上传并行度
 // 预估时间 (秒)。默认按 100Mbps 百兆网估算 (可改 BANDWIDTH_MBPS 调)。

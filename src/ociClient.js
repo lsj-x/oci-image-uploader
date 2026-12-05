@@ -48,87 +48,213 @@ export class OciClient {
   }
 
   /**
-   * Lightweight probe: read only the file HEAD (a few MB) to report
-   * { layerCount, format, needsCompress, totalBytes } without streaming the whole file.
-   * For outer-gzipped tars, decompress only the first ~2 MB (enough to find manifest.json/index.json
-   * and layer entries) instead of the whole stream.
-   * Used for a "preview before upload" (layer count + estimate time) on file selection.
+   * Lightweight preview probe: walk tar headers only (512 B each) and seek over
+   * entry data using the size in each header. Cost is O(number of entries), not
+   * O(file size), so a 100 GB docker-archive is as cheap as a 100 MB one. This
+   * also finds manifest.json when it sits at the end of the archive (normal for
+   * `docker save`), which a head-only scan cannot.
    */
   async probe(file) {
     const totalBytes = file.size || 0;
     const head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
     const isGzip = head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b;
-    // Scan up to 25% of the file (cap 200 MB) so we find tar entry headers across
-    // multi-layer files; small files scan more, big files cap at 200 MB.
-    const scanSize = Math.min(200 * 1024 * 1024, Math.max(3 * 1024 * 1024, totalBytes * 0.25));
-    let scanBytes;
-    if (isGzip) {
-      // Outer-gzipped: decompress at most ~50 MB of the stream (enough entry headers; avoids
-      // decompressing a multi-GB gzip stream for a preview).
-      const gzTarget = Math.min(scanSize, 50 * 1024 * 1024);
-      scanBytes = await this._decompressHead(file, gzTarget);
-    } else {
-      scanBytes = new Uint8Array(await file.slice(0, scanSize).arrayBuffer());
+    if (isGzip) return this._probeGzip(file, totalBytes);
+    return this._probePlainTar(file, totalBytes);
+  }
+
+  async _probePlainTar(file, totalBytes) {
+    const entries = await this._scanTarEntries(file);
+    const names = entries.map((e) => e.name);
+    const hasManifestJson = names.includes('manifest.json');
+    const hasOciLayout = names.includes('oci-layout');
+    const hasIndexJson = names.includes('index.json');
+    const hasBlobs = names.some((n) => n.startsWith('blobs/'));
+    const isOci = (hasOciLayout && hasIndexJson) || (hasBlobs && !hasManifestJson);
+    const isDockerArchive = hasManifestJson && !isOci;
+
+    let layerCount = 0;
+    if (isDockerArchive) {
+      layerCount = await this._probeDockerLayers(file, entries);
+    } else if (isOci) {
+      layerCount = await this._probeOciLayers(file, entries);
     }
-    // Scan tar headers in scanBytes to count layers + detect format.
-    const decoder = new TextDecoder('utf-8');
+    return {
+      layerCount,
+      totalBytes,
+      needsCompress: isDockerArchive, // docker layers are raw tar -> need gzip
+      format: isOci ? 'oci' : (isDockerArchive ? 'docker-archive' : 'unknown'),
+      isGzip: false,
+    };
+  }
+
+  /** gzip can't be seeked, so only a bounded head is decompressed. Still return
+   *  a usable preview (format 'tar.gz') so the card shows for .tar.gz files. */
+  async _probeGzip(file, totalBytes) {
+    let headBytes = null;
+    let entries = [];
+    try {
+      headBytes = await this._decompressHead(file, 8 * 1024 * 1024);
+      entries = this._scanTarBytes(headBytes);
+    } catch { /* ignore */ }
+    const names = entries.map((e) => e.name);
+    const hasManifestJson = names.includes('manifest.json');
+    const hasBlobs = names.some((n) => n.startsWith('blobs/'));
+    const isDockerArchive = hasManifestJson;
+    const isOci = hasBlobs && !hasManifestJson;
+    let layerCount = 0;
+    if (isDockerArchive && headBytes) {
+      layerCount = this._countDockerLayersInBytes(entries, headBytes);
+    } else if (isOci) {
+      layerCount = names.filter((n) => n.startsWith('blobs/')).length;
+    }
+    return {
+      layerCount,
+      totalBytes,
+      needsCompress: isDockerArchive,
+      format: isDockerArchive ? 'docker-archive (gzip)' : (isOci ? 'oci (gzip)' : 'tar.gz'),
+      isGzip: true,
+    };
+  }
+
+  /** Walk a tar by reading only 512-byte headers and seeking over entry data.
+   *  Handles GNU base-256 sizes (used by layers > ~8 GB) and stops at the
+   *  two-zero-block end-of-archive marker. Returns [{name, offset, size}]. */
+  async _scanTarEntries(file, maxEntries = 20000) {
     const entries = [];
+    const decoder = new TextDecoder('utf-8');
+    const size = file.size || 0;
+    let offset = 0;
+    let zeroRun = 0;
+    while (offset + 512 <= size && entries.length < maxEntries) {
+      const header = new Uint8Array(await file.slice(offset, offset + 512).arrayBuffer());
+      if (header.length < 512) break;
+      if (this._isZeroBlock(header)) {
+        zeroRun += 1;
+        offset += 512;
+        if (zeroRun >= 2) break; // end-of-archive
+        continue;
+      }
+      zeroRun = 0;
+      const name = this._parseTarString(decoder, header, 0, 100);
+      const prefix = this._parseTarString(decoder, header, 345, 155);
+      const fullName = (prefix ? prefix + '/' : '') + name;
+      const fileSize = this._parseTarSizeFromHeader(header);
+      const typeFlag = String.fromCharCode(header[156] || 48);
+      if (fullName && typeFlag !== '5') {
+        entries.push({ name: fullName.replace(/^\.\//, ''), offset: offset + 512, size: fileSize });
+      }
+      if (!Number.isFinite(fileSize) || fileSize < 0) break;
+      offset += 512 + Math.ceil(fileSize / 512) * 512;
+    }
+    return entries;
+  }
+
+  /** Same as _scanTarEntries but over an in-memory buffer (bounded gzip head). */
+  _scanTarBytes(bytes, maxEntries = 20000) {
+    const entries = [];
+    const decoder = new TextDecoder('utf-8');
     let off = 0;
-    while (off + 512 <= scanBytes.length) {
-      const h = scanBytes.subarray(off, off + 512);
-      if (this._isZeroBlock(h)) { off += 512; continue; }
+    let zeroRun = 0;
+    while (off + 512 <= bytes.length && entries.length < maxEntries) {
+      const h = bytes.subarray(off, off + 512);
+      if (this._isZeroBlock(h)) {
+        zeroRun += 1;
+        off += 512;
+        if (zeroRun >= 2) break;
+        continue;
+      }
+      zeroRun = 0;
       const name = this._parseTarString(decoder, h, 0, 100);
       const prefix = this._parseTarString(decoder, h, 345, 155);
       const fullName = (prefix ? prefix + '/' : '') + name;
-      const sizeStr = this._parseTarString(decoder, h, 124, 12);
-      const fileSize = this._parseTarSize(sizeStr);
+      const fileSize = this._parseTarSizeFromHeader(h);
       const typeFlag = String.fromCharCode(h[156] || 48);
-      if (fullName && typeFlag !== '5') entries.push({ name: fullName.replace(/^\.\//, ''), offset: off + 512, size: fileSize });
+      if (fullName && typeFlag !== '5') {
+        entries.push({ name: fullName.replace(/^\.\//, ''), offset: off + 512, size: fileSize });
+      }
+      if (!Number.isFinite(fileSize) || fileSize < 0) break;
       off += 512 + Math.ceil(fileSize / 512) * 512;
     }
-    // Format detection from entry names. ctr-export OCI tar puts blobs/ first and
-    // oci-layout/index.json near the tail, so in a head scan we may only see blobs/.
-    // Distinguish: manifest.json in head => docker-archive; blobs/sha256/ without
-    // manifest.json => OCI layout (ctr/nerdctl export).
-    const names = entries.map(e => e.name);
-    const hasManifestJson = names.includes('manifest.json');
-    const hasBlobs = names.some(n => n.startsWith('blobs/'));
-    const isOci = (names.includes('oci-layout') && names.includes('index.json')) || (hasBlobs && !hasManifestJson);
-    const isDockerArchive = hasManifestJson && !isOci;
-    // OCI layerCount: count blobs/sha256 entries (includes config+manifest, slightly high; good enough for preview).
-    const layerCount = names.filter(n => n.startsWith('blobs/')).length;
-    const needsCompress = isDockerArchive; // docker layers are raw tar -> need gzip; OCI layers already gzipped
-    const format = isOci ? 'oci' : (isDockerArchive ? 'docker-archive' : 'unknown');
-    // docker-archive: precise layer count from manifest.json Layers array.
-    // OCI: use blobs count as an estimate (config+manifest+layers).
-    return { layerCount: isDockerArchive ? this._countDockerLayers(entries, scanBytes) : layerCount, totalBytes, needsCompress, format, isGzip };
+    return entries;
   }
 
-  _countDockerLayers(entries, scanBytes) {
-    // docker-archive manifest.json content: [{ "Config":..., "Layers":["l1","l2"] }] (or lowercase "layers").
-    // Search manifest.json bytes in scanBytes, read its JSON, count the Layers array.
-    const enc = new TextEncoder();
-    const needle = enc.encode('manifest.json');
-    let idx = -1;
-    for (let i = 0; i + needle.length <= scanBytes.length; i++) {
-      let ok = true;
-      for (let j = 0; j < needle.length; j++) { if (scanBytes[i + j] !== needle[j]) { ok = false; break; } }
-      if (ok) { idx = i; break; }
+  /** Parse the 12-byte size field of a tar header. Handles POSIX octal and
+   *  GNU base-256 (high bit of the first byte set), required for >8 GB layers. */
+  _parseTarSizeFromHeader(h) {
+    if (h[124] & 0x80) {
+      let n = h[124] & 0x7f;
+      for (let i = 125; i < 136; i++) n = n * 256 + h[i];
+      return n;
     }
-    const fallback = entries.filter(e => e.size > 1024 && !e.name.includes('.json')).length;
-    if (idx < 0) return fallback;
-    // idx points into a 512B tar header; content starts at the next 512B boundary.
-    const headerStart = Math.floor(idx / 512) * 512;
-    const h = scanBytes.subarray(headerStart, headerStart + 512);
-    const fileSize = parseInt(new TextDecoder().decode(h.subarray(124, 136)).trim(), 8) || 0;
-    const content = scanBytes.subarray(headerStart + 512, headerStart + 512 + Math.min(fileSize, 65536));
+    let s = '';
+    for (let i = 124; i < 136; i++) {
+      const b = h[i];
+      if (b === 0 || b === 0x20) break;
+      s += String.fromCharCode(b);
+    }
+    const n = parseInt(s, 8);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  async _probeDockerLayers(file, entries) {
+    const m = entries.find((e) => e.name === 'manifest.json');
+    if (!m) return 0;
     try {
-      const json = JSON.parse(new TextDecoder().decode(content));
+      const json = JSON.parse(await this._readEntryTextLimited(file, m));
       const arr = Array.isArray(json) ? json : [json];
-      const first = arr[0] || {};
+      const first = arr.find((x) => x && Array.isArray(x.Layers || x.layers)) || arr[0] || {};
       const layers = first.Layers || first.layers;
-      return Array.isArray(layers) ? layers.length : arr.length;
-    } catch { return fallback; }
+      return Array.isArray(layers) ? layers.length : 0;
+    } catch { return 0; }
+  }
+
+  _countDockerLayersInBytes(entries, bytes) {
+    const m = entries.find((e) => e.name === 'manifest.json');
+    if (!m) return 0;
+    try {
+      const content = bytes.subarray(m.offset, m.offset + Math.min(m.size || 0, 16 * 1024 * 1024));
+      const json = JSON.parse(new TextDecoder('utf-8').decode(content));
+      const arr = Array.isArray(json) ? json : [json];
+      const first = arr.find((x) => x && Array.isArray(x.Layers || x.layers)) || arr[0] || {};
+      const layers = first.Layers || first.layers;
+      return Array.isArray(layers) ? layers.length : 0;
+    } catch { return 0; }
+  }
+
+  async _probeOciLayers(file, entries) {
+    const blobCount = entries.filter((e) => e.name.startsWith('blobs/')).length;
+    try {
+      const idxEntry = entries.find((e) => e.name === 'index.json');
+      if (!idxEntry) return blobCount;
+      const idx = JSON.parse(await this._readEntryTextLimited(file, idxEntry));
+      const chosen = (idx.manifests || [])[0];
+      if (!chosen || !chosen.digest) return blobCount;
+      let mEntry = this._findOciEntry(entries, chosen.digest);
+      if (!mEntry) return blobCount;
+      let m = JSON.parse(await this._readEntryTextLimited(file, mEntry));
+      if (Array.isArray(m.manifests) && !m.config) {
+        const sub = m.manifests[0];
+        const subEntry = sub && sub.digest ? this._findOciEntry(entries, sub.digest) : null;
+        if (subEntry) m = JSON.parse(await this._readEntryTextLimited(file, subEntry));
+      }
+      return Array.isArray(m.layers) ? m.layers.length : blobCount;
+    } catch {
+      return blobCount;
+    }
+  }
+
+  _findOciEntry(entries, digest) {
+    const s = String(digest);
+    const hex = s.includes(':') ? s.slice(s.indexOf(':') + 1) : s;
+    return entries.find((e) => e.name === `blobs/sha256/${hex}`) ||
+      entries.find((e) => e.name === hex) ||
+      entries.find((e) => e.name === `blobs/${s}`) || null;
+  }
+
+  async _readEntryTextLimited(file, entry, limit = 16 * 1024 * 1024) {
+    const n = Math.max(0, Math.min(entry.size || 0, limit));
+    const buf = await file.slice(entry.offset, entry.offset + n).arrayBuffer();
+    return new TextDecoder('utf-8').decode(buf);
   }
 
   /** Decompress only the first `targetBytes` of an outer-gzipped file (streaming, low memory). */
@@ -663,8 +789,8 @@ export class OciClient {
       const name = this._parseTarString(decoder, header, 0, 100);
       const prefix = this._parseTarString(decoder, header, 345, 155);
       const fullName = (prefix ? prefix + '/' : '') + name;
-      const sizeStr = this._parseTarString(decoder, header, 124, 12);
-      const fileSize = this._parseTarSize(sizeStr);
+      // Use the header parser so GNU base-256 sizes (>8 GB layers) are handled.
+      const fileSize = this._parseTarSizeFromHeader(header);
       const typeFlag = String.fromCharCode(header[156] || 48);
 
       const dataOffset = offset + 512;
@@ -690,14 +816,6 @@ export class OciClient {
     const max = start + len;
     while (end < max && buf[end] !== 0) end++;
     return decoder.decode(buf.subarray(start, end)).trim();
-  }
-
-  _parseTarSize(str) {
-    const s = str.replace(/\0/g, '').trim();
-    if (!s) return 0;
-    if (s.length > 0 && (s.charCodeAt(0) & 0x80)) return 0;
-    const n = parseInt(s, 8);
-    return Number.isFinite(n) ? n : 0;
   }
 
   async _readEntryText(file, entry) {
