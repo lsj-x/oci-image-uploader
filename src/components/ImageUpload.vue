@@ -166,7 +166,7 @@
 
 <script setup>
 import { computed, reactive, ref } from 'vue';
-import { OciClient } from './ociClient';
+import { OciClient } from '../ociClient';
 
 defineOptions({ name: 'ImageUpload' });
 

@@ -254,7 +254,7 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted } from 'vue';
-import { OciClient } from './ociClient.js';
+import { OciClient } from '../ociClient.js';
 
 // ===== 状态 =====
 const baseUrl = ref('/v2'); // 相对路径，随页面主机/端口自动适配（同上传页）

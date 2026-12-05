@@ -1,7 +1,7 @@
 <script setup>
 import { ref } from 'vue';
-import ImageUpload from './ImageUpload.vue';
-import ImageManagement from './ImageManagement.vue';
+import ImageUpload from './components/ImageUpload.vue';
+import ImageManagement from './components/ImageManagement.vue';
 
 const active = ref('upload'); // 'upload' | 'manage'
 </script>

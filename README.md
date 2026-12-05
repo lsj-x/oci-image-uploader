@@ -24,9 +24,52 @@ npm run build    # 产出 dist/
 4. 点击“开始上传”，查看每层进度与速率/ETA
 
 ## 文件说明
-- `ImageUpload.vue`：上传页面、预览卡片、每层进度条、输入校验、中断处理
-- `ImageManagement.vue`：镜像管理页面（列表、筛选、详情、改 Tag、删 Tag、删镜像）
-- `ociClient.js`：纯前端 OCI 客户端（tar 解析、Web Worker 多核压缩、流式分块上传、digest 校验、断点续传）
+- `src/components/ImageUpload.vue`：上传页面、预览卡片、每层进度条、输入校验、中断处理
+- `src/components/ImageManagement.vue`：镜像管理页面（列表、筛选、详情、改 Tag、删 Tag、删镜像）
+- `src/App.vue`：根组件，左侧导航 + 右侧内容切换
+- `src/main.js`：上传页入口
+- `src/main-management.js`：管理页入口
+- `src/ociClient.js`：纯前端 OCI 客户端（tar 解析、Web Worker 多核压缩、流式分块上传、digest 校验、断点续传）
+- `src/index.html`：上传页 HTML 入口
+- `src/index-management.html`：管理页 HTML 入口
+
+## 目录结构
+```
+oci-image-uploader/
+├── src/                    # 前端源码
+│   ├── components/         # Vue 组件
+│   │   ├── ImageUpload.vue
+│   │   └── ImageManagement.vue
+│   ├── App.vue             # 根组件（导航 + 内容切换）
+│   ├── main.js             # 上传页入口
+│   ├── main-management.js  # 管理页入口
+│   ├── ociClient.js        # OCI 客户端
+│   ├── index.html          # 上传页 HTML
+│   └── index-management.html # 管理页 HTML
+├── docker/                 # Docker 部署
+│   ├── Dockerfile
+│   ├── docker-compose.yml
+│   ├── nginx.conf
+│   └── zot/
+│       └── config.json
+├── k8s/                    # Kubernetes 部署
+│   ├── namespace.yaml
+│   ├── zot/
+│   │   ├── configmap.yaml
+│   │   ├── secret.yaml
+│   │   ├── pvc.yaml
+│   │   ├── deployment.yaml
+│   │   └── service.yaml
+│   └── uploader/
+│       ├── deployment.yaml
+│       ├── service.yaml
+│       └── ingress.yaml
+├── scripts/
+│   └── deploy.sh           # 一键部署脚本
+├── vite.config.js          # Vite 构建配置
+├── package.json
+└── README.md
+```
 
 ## 部署（一键）
 
