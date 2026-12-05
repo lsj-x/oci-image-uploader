@@ -45,11 +45,32 @@ npm run build    # 产出 dist/
 # 构建并运行后，访问：http://localhost:8080/
 ```
 
-或者使用 Docker Compose：
+### 方式一（补充）：Docker Compose（前端 + zot Registry 一键启动）
+
+本项目为纯前端，需要一个 OCI Registry 做镜像存储后端。推荐使用 Docker Compose 一次性启动 **前端 + zot Registry**：
 
 ```bash
+# 在项目根目录执行
 docker compose up -d
-# 访问：http://localhost:8080/
+
+# 访问地址：http://localhost:8080/
+```
+
+**默认鉴权账号：**
+- 用户名：`admin`
+- 密码：`admin123`
+
+> ⚠️ 首次启动请在管理页填写鉴权（Basic）：用户名 `admin`，密码 `admin123`。
+>
+> **修改默认密码：** 编辑 `docker-compose.yml` 中 zot 服务的 `command` 行，将 `admin123` 改为你的密码，然后重新 `docker compose up -d` 即可。或者直接修改容器内 `/etc/zot/htpasswd` 文件。
+
+```
+# docker-compose.yml 中 zot 服务示例：
+zot:
+  entrypoint: ["/bin/sh", "-c"]
+  command: >
+    echo 'admin:$(openssl passwd -6 <你的新密码>)' > /etc/zot/htpasswd &&
+    exec zot-server serve --config /etc/zot/config.json
 ```
 
 ### 方式二：Kubernetes（生产/测试集群）

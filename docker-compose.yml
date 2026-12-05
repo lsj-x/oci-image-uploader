@@ -1,6 +1,28 @@
 version: "3.8"
 
 services:
+  # ------------------------------------------------------------
+  # zot —— OCI Registry（镜像存储后端）
+  # ------------------------------------------------------------
+  zot:
+    image: ghcr.io/project-zot/zot-server:latest
+    container_name: zot
+    ports:
+      - "5000:5000"
+    # 容器启动时自动生成默认账号密码 htpasswd（admin / admin123）
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      echo 'admin:$(openssl passwd -6 admin123)' > /etc/zot/htpasswd &&
+      echo '默认账号：admin / 密码：admin123' &&
+      exec zot-server serve --config /etc/zot/config.json
+    volumes:
+      - ./docker/zot/config.json:/etc/zot/config.json:ro
+      - zot-data:/var/lib/zot
+    restart: unless-stopped
+
+  # ------------------------------------------------------------
+  # oci-image-uploader —— 纯前端上传/管理页面（Nginx 托管）
+  # ------------------------------------------------------------
   oci-image-uploader:
     build:
       context: ..
@@ -10,13 +32,12 @@ services:
     ports:
       - "${PORT:-8080}:80"
     restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:80/health"]
-      interval: 30s
-      timeout: 3s
-      retries: 3
-      start_period: 5s
+    depends_on:
+      - zot
+    # 前端通过 Nginx 反代 /v2/ 到 zot:5000，浏览器只需访问前端端口即可
+    environment:
+      - VITE_BASE_URL=/v2
 
-    # 如需改为自定义 registry 地址，可在运行时通过环境变量或
-    # 挂载自定义 nginx.conf 覆盖；默认使用相对路径 /v2，随页面
-    # 主机/端口自动适配。
+volumes:
+  zot-data:
+    driver: local
