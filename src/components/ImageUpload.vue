@@ -52,14 +52,14 @@
             </span>
             <span v-if="preview.format !== 'unknown'" class="iu-chip chip-info">{{ preview.format }}</span>
           </div>
-          <div class="iu-preview-row">
+          <div v-if="preview.layerCount > 0" class="iu-preview-row">
             <span>⏱ 预估</span><b>{{ estimateText }}</b>
             <span class="iu-muted">核 {{ compressWorkers }} · 并行 {{ uploadConcurrency }}</span>
           </div>
           <div v-if="preview.isGzip && preview.layerCount === 0" class="iu-preview-note">
             外层是 gzip 压缩，不整包解压无法统计层数；上传时会先解压再处理，耗时更长
           </div>
-          <div v-else class="iu-preview-note">改核数/并行度会更新预估；上传后显示实际速率与剩余</div>
+          <div v-else-if="preview.layerCount > 0" class="iu-preview-note">改核数/并行度会更新预估；上传后显示实际速率与剩余</div>
         </div>
         <div v-else-if="preview.probing" class="iu-preview iu-preview-pending">解析文件头部…</div>
 
