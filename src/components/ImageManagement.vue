@@ -53,9 +53,18 @@
             </div>
           </div>
           <div class="iu-filter-hint">
-            匹配 {{ filteredImages.length }} / {{ allImages.length }} 条镜像
+            匹配 {{ filteredGroups.length }} / {{ groupedImages.length }} 条镜像
           </div>
           </div>
+        </div>
+
+        <!-- 磁盘用量: 整个仓库 + 每项目 -->
+        <div v-if="loaded && totalUsageBytes > 0" class="iu-usage">
+          <div class="iu-usage-total">💾 仓库总磁盘用量 <b>{{ formatBytes(totalUsageBytes) }}</b><span class="iu-muted">（去重后）</span></div>
+          <div class="iu-usage-projects">
+            <span v-for="p in projectUsage" :key="p.repo" class="iu-usage-chip">{{ p.repo }} {{ formatBytes(p.bytes) }}</span>
+          </div>
+          <div class="iu-usage-note">按各镜像 manifest 引用的 blob 去重求和；跨项目共享的层在每个项目里各计一次</div>
         </div>
 
         <!-- 错误提示 -->
@@ -63,11 +72,11 @@
         <!-- 成功提示 -->
         <div v-if="successMsg" class="iu-result iu-success"><b>✅</b><div>{{ successMsg }}</div></div>
 
-        <!-- 镜像列表 -->
-        <div v-if="filteredImages.length === 0 && !loading && loaded" class="iu-empty">
+        <!-- 镜像列表 (同一镜像多 Tag 合一行, Tag 列放所有 Tag) -->
+        <div v-if="filteredGroups.length === 0 && !loading && loaded" class="iu-empty">
           暂无匹配的镜像
         </div>
-        <div v-if="filteredImages.length > 0" class="iu-table-card">
+        <div v-if="filteredGroups.length > 0" class="iu-table-card">
           <table class="iu-table">
           <thead>
             <tr>
@@ -77,32 +86,55 @@
               <th>架构</th>
               <th>Digest</th>
               <th>大小</th>
-              <th>上传时间</th>
+              <th>镜像构建时间</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="(img, i) in filteredImages" :key="i" class="iu-table-row" @click="selectImage(img)">
-              <td class="iu-table-cell"><span class="iu-table-repo">{{ img.project }}</span></td>
-              <td class="iu-table-cell">{{ img.image }}</td>
-              <td class="iu-table-cell"><span class="iu-table-tag">{{ img.tag }}</span></td>
-              <td class="iu-table-cell"><span class="iu-table-arch">{{ img.platforms }}</span></td>
+            <tr v-for="(g, i) in pagedGroups" :key="i" class="iu-table-row" @click="selectImage(g.entries[0])">
+              <td class="iu-table-cell"><span class="iu-table-repo">{{ g.project }}</span></td>
+              <td class="iu-table-cell">{{ g.image }}</td>
               <td class="iu-table-cell">
-                <span class="iu-table-digest">{{ img.digest.slice(7, 19) }}…</span>
+                <div class="iu-tag-chips">
+                  <span v-for="e in g.entries" :key="e.tag" class="iu-tag-chip"
+                        :class="{ active: selectedImage && selectedImage.ref === e.ref }"
+                        :title="'查看 ' + e.tag + ' 详情'" @click.stop="selectImage(e)">
+                    {{ e.tag }}
+                    <span class="iu-tag-chip-x" :title="'删除 Tag ' + e.tag" @click.stop="openDeleteTag(e)">×</span>
+                  </span>
+                </div>
               </td>
-              <td class="iu-table-cell">{{ formatBytes(img.size) }}</td>
-              <td class="iu-table-cell">{{ img.uploadTime || '未知' }}</td>
+              <td class="iu-table-cell"><span class="iu-table-arch">{{ g.entries[0].platforms }}</span></td>
+              <td class="iu-table-cell">
+                <span class="iu-table-digest" :title="g.entries[0].digest">{{ g.entries[0].digest.slice(7, 19) }}…</span>
+              </td>
+              <td class="iu-table-cell">{{ formatBytes(g.entries[0].size) }}</td>
+              <td class="iu-table-cell">{{ g.entries[0].uploadTime || '未知' }}</td>
               <td class="iu-table-cell">
                 <div class="iu-table-actions">
-                  <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openAddTag(img)">➕ 新增 Tag</button>
-                  <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openEditTag(img)">✏️ 改 Tag</button>
-                  <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openDeleteTag(img)">🏷️ 删 Tag</button>
-                  <button class="iu-btn iu-btn-sm iu-btn-danger" @click.stop="confirmDelete(img)">🗑️ 删镜像</button>
+                  <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openAddTag(g.entries[0])">➕ 新增 Tag</button>
+                  <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openEditTag(g.entries[0])">✏️ 改 Tag</button>
+                  <button class="iu-btn iu-btn-sm iu-btn-danger" @click.stop="confirmDeleteGroup(g)">🗑️ 删镜像</button>
                 </div>
               </td>
             </tr>
           </tbody>
         </table>
+        </div>
+
+        <!-- 分页: 默认 10 行/页, 可选 5/10/20/50 -->
+        <div v-if="filteredGroups.length > 0" class="iu-pager">
+          <span class="iu-pager-info">共 {{ filteredGroups.length }} 条镜像 · 第 {{ safePage }} / {{ totalPages }} 页</span>
+          <div class="iu-pager-right">
+            <select :value="pageSize" class="iu-input iu-pager-size" @change="onPageSizeChange($event)">
+              <option :value="5">5 行/页</option>
+              <option :value="10">10 行/页</option>
+              <option :value="20">20 行/页</option>
+              <option :value="50">50 行/页</option>
+            </select>
+            <button class="iu-btn iu-btn-sm iu-btn-outline" :disabled="safePage <= 1" @click="page = safePage - 1">‹ 上一页</button>
+            <button class="iu-btn iu-btn-sm iu-btn-outline" :disabled="safePage >= totalPages" @click="page = safePage + 1">下一页 ›</button>
+          </div>
         </div>
 
         <!-- 选中后的详情面板 -->
@@ -115,7 +147,7 @@
             </div>
             <div class="iu-detail-actions">
               <button class="iu-btn iu-btn-sm iu-btn-outline" @click="selectedImage = null">← 返回列表</button>
-              <button class="iu-btn iu-btn-sm iu-btn-danger" @click="confirmDelete(selectedImage)">🗑️ 删除此镜像</button>
+              <button class="iu-btn iu-btn-sm iu-btn-danger" @click="openDeleteTag(selectedImage)">🏷️ 删除此 Tag</button>
             </div>
           </div>
 
@@ -193,16 +225,17 @@
           </div>
         </div>
 
-        <!-- 删除确认 -->
-        <div v-if="showDeleteConfirm" class="iu-modal">
+        <!-- 删除镜像确认 (整镜像: 删全部 Tag) -->
+        <div v-if="showDeleteGroup" class="iu-modal">
           <div class="iu-modal-content">
             <div class="iu-modal-title">⚠️ 确认删除镜像</div>
             <div class="iu-modal-body">
-              即将删除 <b>{{ delRef }}</b>，该操作不可逆，已上传的镜像将被移除。
+              即将删除 <b>{{ deleteGroup?.name }}</b> 的全部 {{ deleteGroup?.entries.length }} 个 Tag
+              （{{ deleteGroup?.entries.map(e => e.tag).join(', ') }}），该操作不可逆。
             </div>
             <div class="iu-modal-actions">
-              <button class="iu-btn iu-btn-sm iu-btn-outline" @click="showDeleteConfirm = false">取消</button>
-              <button class="iu-btn iu-btn-sm iu-btn-danger" @click="doDelete">确认删除</button>
+              <button class="iu-btn iu-btn-sm iu-btn-outline" @click="showDeleteGroup = false">取消</button>
+              <button class="iu-btn iu-btn-sm iu-btn-danger" @click="doDeleteGroup">确认删除</button>
             </div>
           </div>
         </div>
@@ -252,20 +285,6 @@
             </div>
           </div>
         </div>
-
-        <!-- 删除镜像弹窗 -->
-        <div v-if="showDeleteConfirm" class="iu-modal">
-          <div class="iu-modal-content">
-            <div class="iu-modal-title">⚠️ 确认删除镜像</div>
-            <div class="iu-modal-body">
-              即将删除 <b>{{ delRef }}</b> 的 manifest，该操作不可逆。
-            </div>
-            <div class="iu-modal-actions">
-              <button class="iu-btn iu-btn-sm iu-btn-outline" @click="showDeleteConfirm = false">取消</button>
-              <button class="iu-btn iu-btn-sm iu-btn-danger" @click="doDelete">确认删除镜像</button>
-            </div>
-          </div>
-        </div>
       </div>
     </div>
   </div>
@@ -295,6 +314,10 @@ const filterTag = ref('');
 // 全量镜像列表（扁平：每条 = { project, image, tag, digest, size, uploadTime, name, ref }）
 const allImages = ref([]);
 
+// 磁盘用量: 整个仓库 (去重) + 每项目
+const totalUsageBytes = ref(0);
+const projectUsage = ref([]); // [{ repo, bytes }]
+
 // 选中后的详情
 const selectedImage = ref(null);
 const manifest = ref(null);
@@ -302,9 +325,9 @@ const configInfo = ref(null); // 构建信息 (config JSON)
 const configLoading = ref(false);
 const variants = ref([]); // 多架构 index 的变体列表
 
-// 删除确认
-const showDeleteConfirm = ref(false);
-const delRef = ref('');
+// 删除镜像确认 (整镜像: 删全部 Tag)
+const showDeleteGroup = ref(false);
+const deleteGroup = ref(null);
 // 新增 Tag 弹窗
 const showAddTag = ref(false);
 const addTagImg = ref(null);
@@ -334,18 +357,41 @@ function objectKeys(obj) {
   return Object.keys(obj).join(', ') || '—';
 }
 
-// ===== 筛选结果 =====
-const filteredImages = computed(() => {
+// ===== 分组 (同一镜像多 Tag 合一行) + 筛选 + 分页 =====
+const groupedImages = computed(() => {
+  const map = new Map();
+  for (const e of allImages.value) {
+    if (!map.has(e.name)) map.set(e.name, { project: e.project, image: e.image, name: e.name, entries: [] });
+    map.get(e.name).entries.push(e);
+  }
+  return [...map.values()];
+});
+
+const filteredGroups = computed(() => {
   const r = filterRepo.value.toLowerCase();
   const i = filterImage.value.toLowerCase();
   const t = filterTag.value.toLowerCase();
-  return allImages.value.filter((img) => {
-    if (r && !img.project.toLowerCase().includes(r)) return false;
-    if (i && !img.image.toLowerCase().includes(i)) return false;
-    if (t && !img.tag.toLowerCase().includes(t)) return false;
+  return groupedImages.value.filter((g) => {
+    if (r && !g.project.toLowerCase().includes(r)) return false;
+    if (i && !g.image.toLowerCase().includes(i)) return false;
+    if (t && !g.entries.some((e) => e.tag.toLowerCase().includes(t))) return false;
     return true;
   });
 });
+
+// 分页: 默认 10 行/页, 可选 5/10/20/50
+const pageSize = ref(10);
+const page = ref(1);
+const totalPages = computed(() => Math.max(1, Math.ceil(filteredGroups.value.length / pageSize.value)));
+const safePage = computed(() => Math.min(Math.max(1, page.value), totalPages.value));
+const pagedGroups = computed(() => {
+  const start = (safePage.value - 1) * pageSize.value;
+  return filteredGroups.value.slice(start, start + pageSize.value);
+});
+function onPageSizeChange(e) {
+  pageSize.value = Number(e.target.value) || 10;
+  page.value = 1;
+}
 
 // ===== 工具 =====
 function buildAuth() {
@@ -386,6 +432,8 @@ async function loadAll() {
   allImages.value = [];
   selectedImage.value = null;
   manifest.value = null;
+  totalUsageBytes.value = 0;
+  projectUsage.value = [];
 
   try {
     const client = new OciClient({
@@ -398,7 +446,17 @@ async function loadAll() {
     const cat = await client.listRepositories();
     const repos = cat.repositories || [];
 
-    // 2) 对每个仓库获取 tags，再获取每个 tag 的 manifest（digest/size/上传时间）
+    // 磁盘用量: 按 blob digest 去重 (registry 里 blob 只存一份)
+    const blobSizes = new Map(); // digest -> size, 全仓库去重
+    const projectBlobs = new Map(); // repo -> Map<digest, size>
+    const addBlob = (repo, digest, size) => {
+      if (!digest || !size) return;
+      blobSizes.set(digest, size);
+      if (!projectBlobs.has(repo)) projectBlobs.set(repo, new Map());
+      projectBlobs.get(repo).set(digest, size);
+    };
+
+    // 2) 对每个仓库获取 tags，再获取每个 tag 的 manifest（digest/size/构建时间）
     for (const repo of repos) {
       try {
         const tagsData = await client.listTags(repo);
@@ -425,15 +483,19 @@ async function loadAll() {
                 return `${p.architecture || '?'}/${p.os || '?'}${p.variant ? '/' + p.variant : ''}`;
               });
               size = variants.reduce((s, v) => s + (v.size || 0), 0);
-              // 取第一个子 manifest 的 config created 作为上传时间
-              if (variants.length > 0) {
+              // 每个子 manifest: 用量计入其 layers + config; 第一个的 config created 作为构建时间
+              for (const v of variants) {
+                addBlob(repo, v.digest, v.size);
                 try {
-                  const firstDigest = variants[0].digest;
-                  const sub = await client.getManifest(repo, firstDigest);
-                  const cfgDigest = sub.manifest.config?.digest;
-                  if (cfgDigest) {
-                    const cfg = await client.getConfig(repo, cfgDigest);
-                    if (cfg.created) uploadTime = cfg.created;
+                  const sub = await client.getManifest(repo, v.digest);
+                  for (const l of sub.manifest.layers || []) addBlob(repo, l.digest, l.size);
+                  const cfgDesc = sub.manifest.config;
+                  if (cfgDesc) addBlob(repo, cfgDesc.digest, cfgDesc.size);
+                  if (v === variants[0] && cfgDesc?.digest) {
+                    try {
+                      const c = await client.getConfig(repo, cfgDesc.digest);
+                      if (c.created) uploadTime = c.created;
+                    } catch (e) {}
                   }
                 } catch (e) {}
               }
@@ -441,7 +503,10 @@ async function loadAll() {
               // 单 manifest
               const layers = manifestData.layers || [];
               size = layers.reduce((s, l) => s + (l.size || 0), 0);
-              const cfgDigest = manifestData.config?.digest;
+              for (const l of layers) addBlob(repo, l.digest, l.size);
+              const cfgDesc = manifestData.config;
+              if (cfgDesc) addBlob(repo, cfgDesc.digest, cfgDesc.size);
+              const cfgDigest = cfgDesc?.digest;
               if (cfgDigest) {
                 try {
                   const cfg = await client.getConfig(repo, cfgDigest);
@@ -471,6 +536,12 @@ async function loadAll() {
         // 单个仓库获取失败跳过
       }
     }
+
+    // 3) 磁盘用量汇总: 全仓库去重 + 每项目 (跨项目共享层各计一次)
+    totalUsageBytes.value = [...blobSizes.values()].reduce((s, n) => s + n, 0);
+    projectUsage.value = [...projectBlobs.entries()]
+      .map(([repo, m]) => ({ repo, bytes: [...m.values()].reduce((s, n) => s + n, 0) }))
+      .sort((a, b) => b.bytes - a.bytes);
   } catch (err) {
     errorMsg.value = err?.message || String(err);
   } finally {
@@ -683,32 +754,45 @@ async function doDeleteTag() {
   }
 }
 
-// ===== 删除镜像 =====
-function confirmDelete(img) {
-  delRef.value = img.ref;
-  selectedImage.value = img; // 记录待删对象
-  showDeleteConfirm.value = true;
+// ===== 删除镜像 (整镜像: 删该镜像的全部 Tag) =====
+function confirmDeleteGroup(g) {
+  deleteGroup.value = g;
+  showDeleteGroup.value = true;
 }
 
-async function doDelete() {
-  showDeleteConfirm.value = false;
+async function doDeleteGroup() {
+  showDeleteGroup.value = false;
   errorMsg.value = '';
   successMsg.value = '';
   loading.value = true;
-  const img = selectedImage.value;
+  const g = deleteGroup.value;
   try {
     const client = new OciClient({
       baseUrl: baseUrl.value,
       auth: buildAuth(),
       abortSignal: new AbortController().signal,
     });
-    await client.deleteManifest(img.name, img.tag);
-    // 从列表移除
-    allImages.value = allImages.value.filter((x) => x.ref !== img.ref);
-    if (selectedImage.value && selectedImage.value.ref === img.ref) selectedImage.value = null;
-    manifest.value = null;
-    configInfo.value = null;
-    successMsg.value = `已删除 ${delRef.value}`;
+    // 逐个删 Tag (manifest); 单个失败不中断, 最后汇总
+    const failed = [];
+    for (const e of g.entries) {
+      try {
+        await client.deleteManifest(e.name, e.tag);
+      } catch (err) {
+        failed.push(`${e.tag} (${err?.message || err})`);
+      }
+    }
+    // 从列表移除整个镜像
+    allImages.value = allImages.value.filter((x) => x.name !== g.name);
+    if (selectedImage.value && selectedImage.value.name === g.name) {
+      selectedImage.value = null;
+      manifest.value = null;
+      configInfo.value = null;
+    }
+    if (failed.length) {
+      errorMsg.value = `部分 Tag 删除失败: ${failed.join('; ')}`;
+    } else {
+      successMsg.value = `已删除 ${g.name}（${g.entries.length} 个 Tag）`;
+    }
   } catch (err) {
     successMsg.value = '';
     errorMsg.value = err?.message || String(err);
@@ -853,4 +937,44 @@ async function doDelete() {
 .iu-table-actions {
   display: flex; gap: 6px;
 }
+
+/* Tag chips (同一镜像多 Tag 合一行) */
+.iu-tag-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.iu-tag-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border: 1px solid #d8dee8; border-radius: 10px;
+  font-size: 12px; font-weight: 600; color: #1f2933; background: #fff; cursor: pointer;
+  transition: border-color .15s, color .15s;
+}
+.iu-tag-chip:hover { border-color: #2d7ff9; color: #2d7ff9; }
+.iu-tag-chip.active { border-color: #2d7ff9; color: #2d7ff9; background: #f5f9ff; }
+.iu-tag-chip-x {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 14px; height: 14px; border-radius: 50%; font-size: 11px; line-height: 1; color: #8b95a5;
+}
+.iu-tag-chip-x:hover { background: #fdecec; color: #c53030; }
+
+/* 磁盘用量卡片 */
+.iu-usage {
+  background: #f8fafc; border: 1px solid #eef1f5; border-radius: 10px;
+  padding: 12px 16px; margin-bottom: 12px;
+}
+.iu-usage-total { font-size: 13px; color: #425062; margin-bottom: 8px; }
+.iu-usage-total b { color: #1f2933; font-size: 15px; }
+.iu-usage-projects { display: flex; flex-wrap: wrap; gap: 6px; }
+.iu-usage-chip {
+  padding: 3px 10px; background: #fff; border: 1px solid #e5e8ee; border-radius: 12px;
+  font-size: 12px; color: #425062;
+}
+.iu-usage-chip b { color: #1f2933; }
+.iu-usage-note { font-size: 11px; color: #8b95a5; margin-top: 8px; }
+
+/* 分页 */
+.iu-pager {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  margin-top: 10px; flex-wrap: wrap;
+}
+.iu-pager-info { font-size: 12px; color: #8b95a5; }
+.iu-pager-right { display: flex; align-items: center; gap: 8px; }
+.iu-pager-size { width: auto; padding: 5px 8px; font-size: 13px; }
 </style>
