@@ -15,35 +15,6 @@
       <!-- 基本信息区：Registry 地址 + 鉴权 -->
       <div class="iu-body">
         <div class="iu-field">
-          <label class="iu-label">Registry 地址</label>
-          <div class="iu-row2">
-            <div style="flex: 1;">
-              <input v-model.trim="baseUrl" type="text" placeholder="http://host:port/v2" class="iu-input" />
-            </div>
-            <div class="iu-field-tag">
-              <button class="iu-btn" :disabled="loading" @click="loadAll">🔄 加载镜像</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="iu-field">
-          <label class="iu-label">鉴权</label>
-          <select v-model="authType" class="iu-input iu-sub">
-            <option value="none">匿名（不填）</option>
-            <option value="basic">账号密码（Basic）</option>
-            <option value="bearer">Bearer Token</option>
-          </select>
-          <template v-if="authType === 'basic'">
-            <input v-model.trim="username" type="text" placeholder="用户名（如 admin）" class="iu-input iu-sub" />
-            <input v-model="password" type="password" placeholder="密码" class="iu-input" />
-          </template>
-          <template v-if="authType === 'bearer'">
-            <input v-model.trim="token" type="password" placeholder="Bearer token" class="iu-input" />
-          </template>
-        </div>
-
-        <!-- 筛选：项目名 / 镜像名 / Tag 组合筛选 -->
-        <div class="iu-field">
           <label class="iu-label">筛选（项目名 / 镜像名 / Tag，可组合）</label>
           <div class="iu-row3">
             <div style="flex: 1;">
@@ -256,14 +227,14 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed } from 'vue';
+import { ref, reactive, computed, onMounted } from 'vue';
 import { OciClient } from './ociClient.js';
 
 // ===== 状态 =====
-const baseUrl = ref('http://127.0.0.1:8080/v2');
-const authType = ref('none');
-const username = ref('');
-const password = ref('');
+const baseUrl = ref('http://127.0.0.1:8080/v2'); // 固定本地 registry
+const authType = ref('basic');
+const username = ref('admin');
+const password = ref('harbor123');
 const token = ref('');
 const errorMsg = ref('');
 
@@ -466,6 +437,10 @@ function resetFilters() {
   filterImage.value = '';
   filterTag.value = '';
 }
+
+onMounted(() => {
+  loadAll();
+});
 
 // ===== 选中详情 =====
 async function selectImage(img) {
