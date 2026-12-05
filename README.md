@@ -75,6 +75,8 @@ zot:
 
 ### 方式二：Kubernetes（生产/测试集群）
 
+K8s 部署包含 **前端 + zot Registry** 两个组件，一键部署：
+
 ```bash
 # 默认部署到 default 命名空间
 ./deploy.sh k8s
@@ -82,16 +84,33 @@ zot:
 # 自定义命名空间和镜像
 ./deploy.sh k8s --namespace prod --tag registry.example.com/oci-image-uploader:v1.0
 
+# 自定义 zot 鉴权密码
+./deploy.sh k8s --zot-user admin --zot-pass mysecret
+
 # 访问方式：
 #   NodePort: http://<节点IP>:30080/
 #   或者端口转发: kubectl port-forward -n default svc/oci-image-uploader 8080:80
+#     然后访问: http://localhost:8080/
 ```
 
-K8s 资源文件位于 `k8s/` 目录：
+**默认鉴权账号：**
+- 用户名：`admin`
+- 密码：`admin123`
+
+> ⚠️ 首次启动请在管理页填写鉴权（Basic）：用户名 `admin`，密码 `admin123`。
+>
+> **修改默认密码：** 使用 `--zot-pass` 参数指定新密码，或编辑 `k8s/zot/secret.yaml` 后重新 `kubectl apply`。
+
+**K8s 资源文件位于 `k8s/` 目录：**
 - `namespace.yaml`：命名空间
-- `deployment.yaml`：Deployment（含健康检查、资源限制）
-- `service.yaml`：NodePort 服务（默认 30080）
-- `ingress.yaml`：Ingress（可选，需自行修改域名）
+- `zot/configmap.yaml`：zot 配置
+- `zot/secret.yaml`：zot 鉴权密码（htpasswd）
+- `zot/pvc.yaml`：zot 数据持久化卷
+- `zot/deployment.yaml`：zot Deployment
+- `zot/service.yaml`：zot Service（ClusterIP）
+- `uploader/deployment.yaml`：前端 Deployment
+- `uploader/service.yaml`：前端 Service（NodePort 30080）
+- `uploader/ingress.yaml`：前端 Ingress（可选，需自行修改域名）
 
 ### 构建产物
 

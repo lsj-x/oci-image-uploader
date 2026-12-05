@@ -22,10 +22,12 @@ REGISTRY="${REGISTRY:-}"          # 如 registry.example.com/myproj
 BUILD_CONTEXT="."
 DOCKERFILE="Dockerfile"
 K8S_DIR="k8s"
+ZOT_USER="${ZOT_USER:-admin}"
+ZOT_PASS="${ZOT_PASS:-admin123}"
 
 # ------------------- 工具函数 -------------------
 log_info()  { echo -e "\033[32m[INFO]\033[0m $*"; }
-log_warn()  { echo -e "\033[33m[WARN]\0330m $*"; }
+log_warn()  { echo -e "\033[33m[WARN]\033[0m $*"; }
 log_error() { echo -e "\033[31m[ERROR]\033[0m $*"; exit 1; }
 
 usage() {
@@ -34,18 +36,21 @@ usage() {
 
 模式:
   docker  本地 Docker 构建并运行（默认）
-  k8s     部署到 Kubernetes 集群
+  k8s     部署到 Kubernetes 集群（前端 + zot Registry）
 
 通用选项:
   --port N            宿主机端口（docker 模式，默认 8080）
   --namespace NS      K8s 命名空间（k8s 模式，默认 default）
   --tag TAG           镜像标签（默认 oci-image-uploader:latest）
   --registry REG      镜像仓库前缀，如 registry.example.com/myproj
+  --zot-user U        zot 默认用户名（k8s 模式，默认 admin）
+  --zot-pass P        zot 默认密码（k8s 模式，默认 admin123）
   -h, --help          显示此帮助
 
 示例:
   $0 docker --port 9090
   $0 k8s --namespace prod --tag registry.example.com/oci-image-uploader:v1.0
+  $0 k8s --zot-user admin --zot-pass mysecret
 EOF
   exit 0
 }
@@ -59,6 +64,8 @@ while [[ $# -gt 0 ]]; do
     --namespace) NAMESPACE="$2"; shift 2 ;;
     --tag)      IMAGE_TAG="$2"; shift 2 ;;
     --registry) REGISTRY="$2"; shift 2 ;;
+    --zot-user) ZOT_USER="$2"; shift 2 ;;
+    --zot-pass) ZOT_PASS="$2"; shift 2 ;;
     -h|--help)  usage ;;
     *)          POSITIONAL+=("$1"); shift ;;
   esac
@@ -81,7 +88,6 @@ deploy_docker() {
 
   # 构建镜像
   docker build \
-    --build-arg BUILDKIT_INLINE_CACHE=1 \
     -t "${IMAGE_TAG}" \
     -f "${DOCKERFILE}" \
     "${BUILD_CONTEXT}"
@@ -123,39 +129,67 @@ deploy_k8s() {
     log_error "无法连接到 Kubernetes 集群，请检查 kubeconfig"
   fi
 
-  # 确定最终镜像标签（用于 k8s 资源文件替换）
+  # 确定最终镜像标签
   FINAL_TAG="${IMAGE_TAG}"
 
-  # 创建命名空间
+  # 1. 创建命名空间
   log_info "创建命名空间: ${NAMESPACE}"
   kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f -
 
-  # 部署资源（按顺序：ns -> deployment -> service -> ingress）
-  log_info "应用 K8s 资源到命名空间: ${NAMESPACE}"
-  kubectl apply -f "${K8S_DIR}/namespace.yaml" -n "${NAMESPACE}"
+  # 2. 生成 zot 的 htpasswd 密码
+  log_info "生成 zot 鉴权密码（用户: ${ZOT_USER}）"
+  ZOT_HASH=$(openssl passwd -6 "${ZOT_PASS}" 2>/dev/null || htpasswd -nbBC 10 "${ZOT_USER}" "${ZOT_PASS}" 2>/dev/null | cut -d: -f2)
+  if [[ -z "${ZOT_HASH}" ]]; then
+    log_warn "无法生成密码哈希，将使用明文（不推荐）"
+    ZOT_HTPASSWD="${ZOT_USER}:${ZOT_PASS}"
+  else
+    ZOT_HTPASSWD="${ZOT_USER}:${ZOT_HASH}"
+  fi
 
+  # 3. 创建 zot-htpasswd Secret
+  log_info "创建 zot 鉴权 Secret"
+  kubectl create secret generic zot-htpasswd \
+    --from-literal=htpasswd="${ZOT_HTPASSWD}" \
+    -n "${NAMESPACE}" \
+    --dry-run=client -o yaml | kubectl apply -f -
+
+  # 4. 部署 zot 资源（配置 -> PVC -> Deployment -> Service）
+  log_info "部署 zot OCI Registry"
+  kubectl apply -f "${K8S_DIR}/zot/configmap.yaml" -n "${NAMESPACE}"
+  kubectl apply -f "${K8S_DIR}/zot/pvc.yaml" -n "${NAMESPACE}"
+  kubectl apply -f "${K8S_DIR}/zot/secret.yaml" -n "${NAMESPACE}"
+  kubectl apply -f "${K8S_DIR}/zot/deployment.yaml" -n "${NAMESPACE}"
+  kubectl apply -f "${K8S_DIR}/zot/service.yaml" -n "${NAMESPACE}"
+
+  # 5. 部署前端资源（Deployment -> Service -> Ingress）
+  log_info "部署 oci-image-uploader 前端"
   # 替换 deployment 中的镜像标签
   sed "s#image: oci-image-uploader:latest#image: ${FINAL_TAG}#g" \
-    "${K8S_DIR}/deployment.yaml" | kubectl apply -n "${NAMESPACE}" -f -
+    "${K8S_DIR}/uploader/deployment.yaml" | kubectl apply -n "${NAMESPACE}" -f -
+  kubectl apply -f "${K8S_DIR}/uploader/service.yaml" -n "${NAMESPACE}"
 
-  kubectl apply -f "${K8S_DIR}/service.yaml" -n "${NAMESPACE}"
-
-  # Ingress 可选：如果文件存在且未被注释则应用
-  if [[ -f "${K8S_DIR}/ingress.yaml" ]]; then
-    log_info "部署 Ingress（如需域名，请先编辑 k8s/ingress.yaml）"
-    kubectl apply -f "${K8S_DIR}/ingress.yaml" -n "${NAMESPACE}" || \
+  # Ingress 可选
+  if [[ -f "${K8S_DIR}/uploader/ingress.yaml" ]]; then
+    log_info "部署 Ingress（如需域名，请先编辑 k8s/uploader/ingress.yaml）"
+    kubectl apply -f "${K8S_DIR}/uploader/ingress.yaml" -n "${NAMESPACE}" || \
       log_warn "Ingress 应用失败，请检查域名或 Ingress Controller 是否可用"
   fi
 
-  # 等待 Pod 就绪
-  log_info "等待 Pod 就绪..."
+  # 6. 等待 Pod 就绪
+  log_info "等待 zot 和 oci-image-uploader Pod 就绪..."
+  kubectl rollout status deployment/zot -n "${NAMESPACE}" --timeout=180s
   kubectl rollout status deployment/oci-image-uploader -n "${NAMESPACE}" --timeout=120s
 
-  # 获取访问方式
+  # 7. 显示访问方式
   log_info "========================================================"
   log_info "部署完成！"
   log_info "命名空间: ${NAMESPACE}"
-  log_info "镜像标签: ${FINAL_TAG}"
+  log_info "前端镜像: ${FINAL_TAG}"
+  log_info "zot 镜像: ghcr.io/project-zot/zot-server:latest"
+  log_info ""
+  log_info "默认鉴权（Basic）:"
+  log_info "  用户名: ${ZOT_USER}"
+  log_info "  密码: ${ZOT_PASS}"
   log_info ""
   log_info "访问方式:"
   log_info "  1. NodePort: http://<节点IP>:30080/"
@@ -163,6 +197,7 @@ deploy_k8s() {
   log_info "     然后访问: http://localhost:8080/"
   log_info ""
   log_info "查看 Pod: kubectl get pods -n ${NAMESPACE} -l app=oci-image-uploader"
+  log_info "查看 zot Pod: kubectl get pods -n ${NAMESPACE} -l app=zot"
   log_info "查看日志: kubectl logs -f -n ${NAMESPACE} deployment/oci-image-uploader"
   log_info "========================================================"
 }
