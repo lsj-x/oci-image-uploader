@@ -79,6 +79,12 @@
         </div>
 
         <div class="iu-field">
+          <label class="iu-label">跨仓库复用（可选）</label>
+          <input v-model.trim="mountFrom" type="text" placeholder="testproj/base, testproj/common" :disabled="uploading" class="iu-input" />
+          <div class="iu-sub-label">同 registry 其他 repo 里已有的层，用 mount 零传输复用（逗号分隔）</div>
+        </div>
+
+        <div class="iu-field">
           <label class="iu-label">鉴权</label>
           <select v-model="authType" :disabled="uploading" class="iu-input">
             <option value="none">匿名（不填）</option>
@@ -148,6 +154,7 @@
               <span class="iu-layer-pct">
                 <template v-if="ls && ls.status === 'done'">✔ 完成</template>
                 <template v-else-if="ls && ls.status === 'skipped'">⊘ 已存在</template>
+                <template v-else-if="ls && ls.status === 'mounted'">⚡ 已复用(mount)</template>
                 <template v-else-if="ls && ls.status === 'compressing'">⚙ 压缩中…</template>
                 <template v-else-if="ls && ls.status === 'failed'">✕ 失败</template>
                 <template v-else-if="ls && ls.status === 'retrying'">↻ 重试中…</template>
@@ -189,6 +196,8 @@ const file = ref(null);
 const project = ref('');
 const image = ref('');
 const tag = ref('latest');
+const mountFrom = ref(''); // 跨仓库复用候选 repo（逗号分隔）
+const mountFromList = computed(() => mountFrom.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean));
 const token = ref('');
 const authType = ref('none'); // none | basic | bearer
 const compressWorkers = ref(2); // 压缩核数 (gzip+sha 并行) 默认 2c
@@ -260,9 +269,11 @@ function fmtDuration(sec) {
 
 // phase 中文映射
 const phaseMap = {
+  scanning: '解析包结构',
   config: '上传配置',
   compressing: '压缩层',
   uploading: '上传层',
+  mounted: '复用层(mount)',
   manifest: '提交镜像清单',
 };
 
@@ -439,7 +450,7 @@ async function handleUpload() {
 
     const result = await client.uploadImage(
       file.value,
-      { project: project.value, image: image.value, tag: tag.value },
+      { project: project.value, image: image.value, tag: tag.value, mountFrom: mountFromList.value },
       (p) => {
         progress.layerIndex = p.layerIndex ?? 0;
         progress.totalLayers = p.totalLayers ?? 0;
@@ -576,10 +587,12 @@ async function handleUpload() {
 .iu-layer-bar { height: 8px; background: #eef1f5; border-radius: 4px; overflow: hidden; }
 .iu-layer-bar-fill { height: 100%; background: linear-gradient(90deg,#2d7ff9,#4a90e2); transition: width .15s ease; border-radius: 4px; }
 .iu-layer-row.ls-done .iu-layer-bar-fill { background: #35734f; }
+.iu-layer-row.ls-mounted .iu-layer-bar-fill { background: #6b46c1; }
 .iu-layer-row.ls-failed .iu-layer-bar-fill { background: #c53030; }
 .iu-layer-row.ls-retrying .iu-layer-bar-fill { background: #b57515; }
 .iu-layer-pct { color: #6b7280; font-size: 11px; text-align: right; }
 .iu-layer-row.ls-done .iu-layer-pct { color: #35734f; font-weight: 600; }
+.iu-layer-row.ls-mounted .iu-layer-pct { color: #6b46c1; font-weight: 600; }
 .iu-layer-row.ls-failed .iu-layer-pct { color: #c53030; }
 .iu-layer-row.ls-retrying .iu-layer-pct { color: #b57515; }
 </style>

@@ -6,6 +6,15 @@
  *   await c.uploadImage(file, { project: 'proj', image: 'img', tag: 'v1' }, onProgress);
  */
 
+// Raw-layer size at/under which the streaming path buffers the *compressed*
+// output so it can HEAD-check / cross-repo mount-check the registry and skip
+// re-uploading existing blobs (re-upload cache). Compressed size is always
+// <= raw, so this bounds the buffered Blob. Note: the compressed chunks are
+// accumulated in a JS array before the Blob is created, so peak heap ~=
+// compressed size; 5 GiB is the practical ceiling for a browser tab.
+// Larger layers stream straight to the registry (no cache) to keep memory low.
+const LAYER_BUFFER_LIMIT = 5 * 1024 * 1024 * 1024;
+
 export class OciClient {
   /**
    * @param {string} baseUrl - registry base, e.g. http://host:8080/v2
@@ -285,11 +294,17 @@ export class OciClient {
   /**
    * Upload a docker-archive tar directly from the browser to an OCI registry.
    * @param {File|Blob} file - docker-archive tar (output of `docker save`)
-   * @param {{project: string, image: string, tag?: string}} ref
+   * @param {{project: string, image: string, tag?: string, mountFrom?: string[]}} ref
    * @param {(p: {layerIndex:number,totalLayers:number,layerBytes:number,totalBytes:number,phase:string})=>void} [onProgress]
    * @returns {Promise<{digest: string, tag: string, configDigest: string, layers: {digest:string,size:number}[]}>}
    */
-  async uploadImage(file, { project, image, tag = 'latest' }, onProgress = () => {}) {
+  async uploadImage(file, { project, image, tag = 'latest', mountFrom }, onProgress = () => {}) {
+    // Outer gzip (`.tar.gz`): stream-decompress and upload layer-by-layer without
+    // ever materializing the decompressed tar in memory. Plain tar keeps the
+    // existing random-access path (fast index + parallel layer workers).
+    if (typeof DecompressionStream !== 'undefined' && typeof CompressionStream !== 'undefined' && await this._isGzipFile(file)) {
+      return this._uploadGzipStreaming(file, { project, image, tag, mountFrom }, onProgress);
+    }
     // 0) Transparently unwrap an outer gzip layer (e.g. `docker save | gzip`).
     const src = await this._unwrapGzip(file);
     const name = this._repoName(project, image);
@@ -381,8 +396,8 @@ export class OciClient {
         let attempt = 0;
         while (true) {
           try {
-            layers[idx] = await this._ensureLayerBlob(name, kind, layerName, src, index, layerProgress, idx, layerNames.length);
-            layerStates[idx] = { digest: layers[idx].digest, status: 'done', bytes: layers[idx].size, size: layers[idx].size };
+            layers[idx] = await this._ensureLayerBlob(name, kind, layerName, src, index, layerProgress, idx, layerNames.length, mountFrom);
+            layerStates[idx] = { digest: layers[idx].digest, status: layers[idx].mounted ? 'mounted' : 'done', bytes: layers[idx].size, size: layers[idx].size };
             onProgress({ layerIndex: idx + 1, totalLayers: layerNames.length, layerBytes: layers[idx].size, totalBytes, phase: 'uploaded', layerStates });
             break;
           } catch (err) {
@@ -431,6 +446,304 @@ export class OciClient {
     return new Blob([out], { type: 'application/x-tar' });
   }
 
+  /** True if the file starts with the gzip magic (1f 8b). */
+  async _isGzipFile(file) {
+    const head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+    return head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b;
+  }
+
+  /**
+   * Streaming upload for outer-gzipped archives (`.tar.gz`).
+   *
+   * A gzip stream cannot be seeked, so the tar is read sequentially twice:
+   *   1) scan headers + capture small JSON metadata (manifest.json / index.json /
+   *      config / oci-layout) to decide what to upload;
+   *   2) stream every required layer straight into the registry
+   *      (decompress -> [compress] -> SHA-256 -> PATCH), discarding the rest.
+   *
+   * Memory stays bounded by chunk size; the decompressed tar is never kept whole.
+   * Cost is two decompressions (native, fast) instead of one + a full in-memory copy.
+   */
+  async _uploadGzipStreaming(file, { project, image, tag = 'latest', mountFrom }, onProgress = () => {}) {
+    const name = this._repoName(project, image);
+    const totalBytes = file.size || 0;
+
+    onProgress({ layerIndex: 0, totalLayers: 0, layerBytes: 0, totalBytes, phase: 'scanning' });
+
+    // ---- pass 1: metadata (headers + small JSON payloads) ----
+    const meta = await this._scanGzipMetadata(file);
+    const plan = this._resolveStreamingPlan(meta, tag);
+
+    const configBytes = meta.raw.get(plan.configEntryName);
+    if (!configBytes) throw new Error(`Invalid archive: config blob ${plan.configEntryName} not found`);
+    const configDigest = `sha256:${await this._sha256Hex(configBytes)}`;
+
+    // ---- config blob ----
+    onProgress({ layerIndex: 0, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'config' });
+    await this._ensureBlob(name, configDigest, configBytes);
+
+    // ---- pass 2: stream each layer as it appears in the tar ----
+    const layerStates = new Array(plan.layers.length).fill(null);
+    const entryToIndex = new Map();
+    plan.layers.forEach((l, i) => entryToIndex.set(l.entryName, i));
+    const doneByEntry = new Map();
+
+    const stream = file.stream().pipeThrough(new DecompressionStream('gzip'));
+    await this._walkTarStream(stream, async ({ name: entryName, size, data }) => {
+      const idx = entryToIndex.get(entryName);
+      if (idx == null) return false; // not a layer we need -> parser skips it
+      const layer = plan.layers[idx];
+      layerStates[idx] = { digest: '', status: 'compressing', bytes: 0, size: 0 };
+      onProgress({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'compressing', layerStates });
+      const desc = await this._streamLayerToRegistry(name, layer, data, size, (sent, phase) => {
+        layerStates[idx] = { ...(layerStates[idx] || {}), status: phase, bytes: sent };
+        onProgress({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase, layerStates });
+      }, mountFrom);
+      layerStates[idx] = { digest: desc.digest, status: desc.mounted ? 'mounted' : 'done', bytes: desc.size, size: desc.size };
+      onProgress({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: desc.size, totalBytes, phase: 'uploaded', layerStates });
+      doneByEntry.set(entryName, desc);
+      return true;
+    });
+
+    const layers = plan.layers.map((l) => {
+      const d = doneByEntry.get(l.entryName);
+      if (!d) throw new Error(`Invalid archive: layer ${l.entryName} not found`);
+      return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest: d.digest, size: d.size };
+    });
+
+    // ---- manifest + tag ----
+    const isOci = plan.kind === 'oci';
+    const manifest = {
+      schemaVersion: 2,
+      mediaType: isOci ? 'application/vnd.oci.image.manifest.v1+json' : 'application/vnd.docker.distribution.manifest.v2+json',
+      config: {
+        mediaType: isOci ? 'application/vnd.oci.image.config.v1+json' : 'application/vnd.docker.container.image.v1+json',
+        digest: configDigest,
+        size: configBytes.byteLength,
+      },
+      layers,
+    };
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+    const manifestDigest = `sha256:${await this._sha256Hex(manifestBytes)}`;
+    onProgress({ layerIndex: plan.layers.length, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'manifest', done: true });
+    await this._putManifest(name, plan.resolvedTag, manifestBytes);
+
+    return { manifestDigest, tag: plan.resolvedTag };
+  }
+
+  /** Pass 1 of the streaming path: walk tar headers, keep small JSON payloads
+   *  (manifest.json / index.json / oci-layout / config / small blobs). */
+  async _scanGzipMetadata(file) {
+    const meta = { entries: [], raw: new Map() };
+    const stream = file.stream().pipeThrough(new DecompressionStream('gzip'));
+    await this._walkTarStream(stream, async ({ name, size, data }) => {
+      meta.entries.push(name);
+      const small = size <= 16 * 1024 * 1024;
+      const isMeta = small && (
+        name === 'manifest.json' ||
+        name === 'index.json' ||
+        name === 'oci-layout' ||
+        /^[0-9a-f]{64}\.json$/.test(name) ||
+        name.startsWith('blobs/sha256/')
+      );
+      if (isMeta) {
+        meta.raw.set(name, await data.readExact(size));
+        return true;
+      }
+      return false;
+    });
+    return meta;
+  }
+
+  /** Resolve archive format + the exact entries to upload from captured metadata. */
+  _resolveStreamingPlan(meta, tag) {
+    const decoder = new TextDecoder('utf-8');
+    const text = (n) => { const b = meta.raw.get(n); return b == null ? null : decoder.decode(b); };
+    const hasManifest = meta.raw.has('manifest.json');
+    const hasOciLayout = meta.raw.has('oci-layout') || meta.entries.includes('oci-layout');
+    const hasIndex = meta.raw.has('index.json');
+
+    let kind;
+    if (hasOciLayout || (hasIndex && !hasManifest)) kind = 'oci';
+    else if (hasManifest) kind = 'docker';
+    else if (hasIndex) kind = 'oci';
+    else throw new Error('Unrecognized archive: need manifest.json (docker) or index.json+oci-layout (OCI)');
+
+    if (kind === 'docker') {
+      const manifestList = JSON.parse(text('manifest.json'));
+      const dm = Array.isArray(manifestList)
+        ? (manifestList.find((m) => m && (m.Config || m.Layers)) || manifestList[0])
+        : manifestList;
+      if (!dm || !dm.Config || !Array.isArray(dm.Layers)) {
+        throw new Error('Invalid docker-archive: missing Config or Layers in manifest.json');
+      }
+      const layers = dm.Layers.map((entryName) => ({ entryName, kind: 'docker' }));
+      const resolvedTag = tag ||
+        (Array.isArray(dm.RepoTags) && dm.RepoTags[0] ? String(dm.RepoTags[0]).split(':').pop() : 'latest');
+      return { kind, configEntryName: dm.Config, layers, resolvedTag };
+    }
+
+    // OCI layout: index.json -> manifest blob -> config + layer digests.
+    const idx = JSON.parse(text('index.json'));
+    const chosen = (idx.manifests || [])[0];
+    if (!chosen || !chosen.digest) throw new Error('Invalid OCI layout: no manifest in index.json');
+    let mText = text(this._ociBlobName(chosen.digest));
+    if (mText == null) throw new Error(`Invalid OCI layout: manifest blob ${chosen.digest} not found`);
+    let m = JSON.parse(mText);
+    if (Array.isArray(m.manifests) && !m.config) {
+      const sub = (m.manifests || [])[0];
+      if (!sub || !sub.digest) throw new Error('Invalid OCI manifest list: empty');
+      const subText = text(this._ociBlobName(sub.digest));
+      if (subText == null) throw new Error(`Invalid OCI manifest list: sub-manifest ${sub.digest} not found`);
+      m = JSON.parse(subText);
+    }
+    if (!m.config || !Array.isArray(m.layers)) {
+      throw new Error('Invalid OCI layout: missing config or layers in manifest');
+    }
+    const layers = m.layers.map((l) => ({
+      entryName: this._ociBlobName(l.digest),
+      kind: 'oci',
+      digest: l.digest,
+    }));
+    const resolvedTag = tag ||
+      (chosen.annotations && chosen.annotations['org.opencontainers.image.ref.name']) || 'latest';
+    return { kind, configEntryName: this._ociBlobName(m.config.digest), layers, resolvedTag };
+  }
+
+  /** `blobs/sha256/<hex>` for a digest (handles bare hex too). */
+  _ociBlobName(digest) {
+    const s = String(digest);
+    const hex = s.includes(':') ? s.slice(s.indexOf(':') + 1) : s;
+    return `blobs/sha256/${hex}`;
+  }
+
+  /** Stream one tar entry into the registry. OCI layers are already gzip and have a
+   *  known digest (HEAD-skip / cross-repo mount when present); docker layers are
+   *  compressed on the fly. */
+  async _streamLayerToRegistry(repoName, layer, data, size, onProgress, mountFrom) {
+    const contentType = 'application/vnd.oci.image.layer.v1.tar+gzip';
+    const knownDigest = layer.kind === 'oci' ? layer.digest : null;
+
+    if (knownDigest && await this._checkBlobExists(repoName, knownDigest)) {
+      await data.skip(size);
+      onProgress(size, 'uploaded');
+      return { digest: knownDigest, size };
+    }
+
+    // Cross-repo mount: digest is known (OCI layer) and the blob exists in one of
+    // the candidate repos -> zero transfer, just discard the bytes.
+    if (knownDigest && await this._tryMountBlob(repoName, knownDigest, mountFrom)) {
+      await data.skip(size);
+      onProgress(size, 'mounted');
+      return { digest: knownDigest, size, mounted: true };
+    }
+
+    const head = size >= 2 ? await data.peek(2) : new Uint8Array(0);
+    // OCI blobs are already-compressed blobs -> upload as-is. docker layers are
+    // normally raw tar, but upload as-is too if they already start with gzip magic.
+    const uploadAsIs = layer.kind === 'oci' || (head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b);
+
+    // docker raw layers: the digest is only known AFTER compression. For layers small
+    // enough to buffer, compress+hash first, then let _ensureBlobChunked HEAD-check the
+    // registry and skip the upload when the blob already exists (re-upload cache).
+    // Larger layers stream straight to the registry (no cache) to bound memory.
+    if (!knownDigest && !uploadAsIs && size <= LAYER_BUFFER_LIMIT) {
+      const { blob, digest, size: csize } = await this._compressLayerToBlob(data, size, (sent) => onProgress(sent, 'compressing'));
+      const st = await this._ensureBlobChunked(repoName, digest, blob, csize, contentType, (sent) => onProgress(sent, 'uploading'), mountFrom);
+      onProgress(csize, st === 'mounted' ? 'mounted' : 'uploaded');
+      return { digest, size: csize, mounted: st === 'mounted' };
+    }
+
+    // Stream straight to the registry (OCI as-is, or large docker layers).
+    const sink = new _BlobSink(this, repoName, knownDigest, contentType);
+    await sink.start();
+
+    if (uploadAsIs) {
+      for await (const chunk of data.take(size)) {
+        await sink.write(chunk);
+        onProgress(sink.total, 'uploading');
+      }
+    } else {
+      const cs = new CompressionStream('gzip');
+      const writer = cs.writable.getWriter();
+      const reader = cs.readable.getReader();
+      const consume = (async () => {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          await sink.write(value);
+          onProgress(sink.total, 'uploading');
+        }
+      })();
+      for await (const chunk of data.take(size)) {
+        await writer.write(chunk);
+      }
+      await writer.close();
+      await consume;
+    }
+
+    const desc = await sink.finish();
+    onProgress(desc.size, 'uploaded');
+    return desc;
+  }
+
+  /** Compress a raw layer entry into a Blob, hashing incrementally (no whole-tar
+   *  buffering). Returns {blob, digest, size} so the caller can HEAD-check and skip. */
+  async _compressLayerToBlob(data, size, onBytes) {
+    const cs = new CompressionStream('gzip');
+    const writer = cs.writable.getWriter();
+    const reader = cs.readable.getReader();
+    const hasher = new Sha256();
+    const parts = [];
+    let total = 0;
+    const consume = (async () => {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        hasher.update(value);
+        parts.push(value);
+        total += value.byteLength;
+        if (onBytes) onBytes(total);
+      }
+    })();
+    for await (const chunk of data.take(size)) {
+      await writer.write(chunk);
+    }
+    await writer.close();
+    await consume;
+    const digest = `sha256:${hasher.hex()}`;
+    const blob = new Blob(parts, { type: 'application/octet-stream' });
+    return { blob, digest, size: total };
+  }
+
+  /** Sequential tar walk over a decompressed byte stream. The handler must consume
+   *  exactly `size` bytes (return true) or nothing (return false, parser skips). */
+  async _walkTarStream(stream, handler) {
+    const data = new _ByteStream(stream, this.abortSignal);
+    const decoder = new TextDecoder('utf-8');
+    while (true) {
+      let header;
+      try {
+        header = await data.readExact(512);
+      } catch {
+        break; // EOF (some tars omit the trailing zero blocks)
+      }
+      if (this._isZeroBlock(header)) break; // end-of-archive marker
+      const name = this._parseTarString(decoder, header, 0, 100);
+      const prefix = this._parseTarString(decoder, header, 345, 155);
+      const fullName = ((prefix ? prefix + '/' : '') + name).replace(/^\.\//, '');
+      const size = this._parseTarSizeFromHeader(header);
+      const typeFlag = String.fromCharCode(header[156] || 48);
+      const padded = Math.ceil(size / 512) * 512;
+      let consumed = false;
+      if (fullName && typeFlag !== '5') {
+        consumed = await handler({ name: fullName, size, typeFlag, data });
+      }
+      if (!consumed) await data.skip(size);
+      await data.skip(padded - size);
+    }
+  }
+
   /** Detect archive type: 'docker' (docker-archive) or 'oci' (OCI layout).
    *  OCI tars (nerdctl/ctr/zot export) carry blobs/ + oci-layout; docker-archive has manifest.json + layer files. */
   async _detectFormat(_file, index) {
@@ -460,7 +773,7 @@ export class OciClient {
   _hexOf(d) { return String(d).slice(String(d).indexOf(':') + 1); }
 
   /** Ensure one layer blob. docker: stream-gzip raw layer. OCI: upload the already-compressed blob as-is. */
-  async _ensureLayerBlob(name, kind, layerName, file, index, onProgress, i, total) {
+  async _ensureLayerBlob(name, kind, layerName, file, index, onProgress, i, total, mountFrom) {
     const entry = index.get(layerName) || index.get(this._hexOf(layerName));
     if (!entry) {
       throw new Error(kind === 'oci'
@@ -471,10 +784,10 @@ export class OciClient {
       const bytes = await this._readEntryBytes(file, entry);
       const digest = `sha256:${await this._sha256Hex(bytes)}`;
       if (onProgress) onProgress({ phase: 'uploading', layerIndex: i + 1, totalLayers: total, digest });
-      await this._ensureBlob(name, digest, bytes);
-      return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest, size: bytes.byteLength };
+      const st = await this._ensureBlob(name, digest, bytes, undefined, mountFrom);
+      return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest, size: bytes.byteLength, mounted: st === 'mounted' };
     }
-    const layerDigest = await this._digestAndGzipForUpload(name, layerName, file, entry, onProgress, i, total);
+    const layerDigest = await this._digestAndGzipForUpload(name, layerName, file, entry, onProgress, i, total, mountFrom);
     return layerDigest;
   }
 
@@ -482,7 +795,7 @@ export class OciClient {
   /** docker path: ensure a layer blob. If the layer entry is ALREADY gzip-compressed
    *  (file starts with 1f 8b), upload it as-is (skip re-gzip, save CPU); otherwise
    *  stream-gzip the raw layer. Returns the layer descriptor. */
-  async _digestAndGzipForUpload(name, layerName, file, entry, onProgress, i, total) {
+  async _digestAndGzipForUpload(name, layerName, file, entry, onProgress, i, total, mountFrom) {
     const totalBytes = file.size || 0;
     // Probe the layer entry's first 2 bytes: gzip magic (0x1f 0x8b) means already compressed.
     const head = new Uint8Array(await file.slice(entry.offset, entry.offset + 2).arrayBuffer());
@@ -492,24 +805,26 @@ export class OciClient {
       const bytes = await this._readEntryBytes(file, entry);
       const digest = `sha256:${await this._sha256Hex(bytes)}`;
       onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: 0, totalBytes, phase: 'uploading', skippedGzip: true });
-      await this._ensureBlobChunked(
+      const st = await this._ensureBlobChunked(
         name, digest, bytes, bytes.byteLength,
         'application/vnd.oci.image.layer.v1.tar+gzip',
         (sent) => onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: sent, totalBytes, phase: 'uploading' }),
+        mountFrom,
       );
-      return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest, size: bytes.byteLength };
+      return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest, size: bytes.byteLength, mounted: st === 'mounted' };
     }
     // Raw layer -> stream-gzip + digest + chunked upload.
     const { blob, digest, size } = await this._gzipAndDigest(file, entry, (bytesDone) => {
       onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: bytesDone, totalBytes, phase: 'compressing' });
     });
     const layerDigest = digest.startsWith('sha256:') ? digest : `sha256:${digest}`;
-    await this._ensureBlobChunked(
+    const st = await this._ensureBlobChunked(
       name, layerDigest, blob, size,
       'application/vnd.oci.image.layer.v1.tar+gzip',
       (sent) => onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: sent, totalBytes, phase: 'uploading' }),
+      mountFrom,
     );
-    return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest: layerDigest, size };
+    return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest: layerDigest, size, mounted: st === 'mounted' };
   }
 
   // ---------- registry helpers ----------
@@ -572,6 +887,38 @@ export class OciClient {
     return false;
   }
 
+  /** Cross-repo blob mount (zero transfer):
+   *  POST /v2/<name>/blobs/uploads/?mount=<digest>&from=<repo>
+   *  201 = mounted, done. 202 = mount failed but the registry opened a normal
+   *  upload session -> DELETE it (best effort) to avoid leaking, try next candidate.
+   *  404/401/403 = candidate repo unusable, try next. Returns true on success. */
+  async _tryMountBlob(name, digest, fromRepos) {
+    const ref = digest.startsWith('sha256:') ? digest : `sha256:${digest}`;
+    for (const from of fromRepos || []) {
+      if (!from || from === name) continue; // same repo is already covered by the HEAD check
+      const url = `${this.baseUrl}/${name}/blobs/uploads/?mount=${ref}&from=${from}`;
+      let res;
+      try {
+        res = await fetch(url, { method: 'POST', headers: this._headers(), body: '', signal: this.abortSignal });
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err; // 用户主动中止，立即传播
+        continue; // 单个候选网络抖动 -> 试下一个
+      }
+      if (res.status === 201) return true;
+      if (res.status === 202) {
+        const loc = res.headers.get('Location');
+        if (loc) {
+          try {
+            await fetch(this._resolveLocation(loc), { method: 'DELETE', headers: this._headers(), signal: this.abortSignal });
+          } catch { /* best effort */ }
+        }
+        continue;
+      }
+      // 404/401/403 等 -> 该候选不可用，试下一个
+    }
+    return false;
+  }
+
   async _initiateUpload(name) {
     // POST /v2/<name>/blobs/uploads/ -> Location header
     const url = `${this.baseUrl}/${name}/blobs/uploads/`;
@@ -604,18 +951,24 @@ export class OciClient {
     return `${base}/${loc}`;
   }
 
-  async _ensureBlob(name, digest, bytes, contentType) {
-    if (await this._checkBlobExists(name, digest)) return;
+  async _ensureBlob(name, digest, bytes, contentType, mountFrom) {
+    if (await this._checkBlobExists(name, digest)) return 'exists';
+    if (await this._tryMountBlob(name, digest, mountFrom)) return 'mounted';
     let location = await this._initiateUpload(name);
     // 单块 PATCH 传完整 blob 后，PUT 不再带 body（避免重复上传导致 416）
     location = await this._patchChunk(location, bytes, 0, bytes.byteLength, 0);
     await this._putUpload(location, digest, null, contentType);
+    return 'uploaded';
   }
 
-  async _ensureBlobChunked(name, digest, blob, size, contentType, onSent) {
+  async _ensureBlobChunked(name, digest, blob, size, contentType, onSent, mountFrom) {
     if (await this._checkBlobExists(name, digest)) {
       if (onSent) onSent(size);
-      return;
+      return 'exists';
+    }
+    if (await this._tryMountBlob(name, digest, mountFrom)) {
+      if (onSent) onSent(size);
+      return 'mounted';
     }
     let location = await this._initiateUpload(name);
     let offset = 0;
@@ -627,6 +980,7 @@ export class OciClient {
       if (onSent) onSent(offset);
     }
     await this._putUpload(location, digest, null, contentType);
+    return 'uploaded';
   }
 
   async _patchChunkWithRetry(location, chunkBlob, start, end, totalSize) {
@@ -636,6 +990,7 @@ export class OciClient {
         return await this._patchChunk(location, chunkBlob, start, end, totalSize);
       } catch (err) {
         lastErr = err;
+        if (err?.name === 'AbortError') throw err; // 用户主动中止，立即传播，不重试
         if (attempt === this.maxRetries) break;
         await this._sleep(300 * attempt);
       }
@@ -966,6 +1321,167 @@ export class OciClient {
   }
 
   _sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+}
+
+// ---------- Streaming helpers for .tar.gz uploads ----------
+
+/**
+ * Buffered reader over a decompressed byte stream. Supports exact reads, peeking
+ * and chunked iteration while keeping memory bounded to the stream's own chunks.
+ */
+class _ByteStream {
+  constructor(stream, abortSignal = null) {
+    this.reader = stream.getReader();
+    this.chunks = [];   // unconsumed Uint8Array views
+    this.length = 0;    // total unconsumed bytes
+    this.eof = false;
+    this.abortSignal = abortSignal;
+  }
+
+  async _pull() {
+    if (this.eof) return false;
+    if (this.abortSignal && this.abortSignal.aborted) throw new DOMException('Aborted', 'AbortError');
+    const { done, value } = await this.reader.read();
+    if (done) { this.eof = true; return false; }
+    this.chunks.push(value);
+    this.length += value.byteLength;
+    return true;
+  }
+
+  async _ensure(n) {
+    while (this.length < n) {
+      if (!(await this._pull())) return false;
+    }
+    return true;
+  }
+
+  /** View of the first `n` bytes (copy only when they span multiple chunks). */
+  _view(n) {
+    const first = this.chunks[0];
+    if (first && first.byteLength >= n) return first.subarray(0, n);
+    const out = new Uint8Array(n);
+    let o = 0;
+    for (const c of this.chunks) {
+      const take = Math.min(c.byteLength, n - o);
+      out.set(c.subarray(0, take), o);
+      o += take;
+      if (o >= n) break;
+    }
+    return out;
+  }
+
+  _drop(n) {
+    let remaining = n;
+    while (remaining > 0) {
+      const c = this.chunks[0];
+      if (c.byteLength <= remaining) {
+        this.chunks.shift();
+        remaining -= c.byteLength;
+      } else {
+        this.chunks[0] = c.subarray(remaining);
+        remaining = 0;
+      }
+    }
+    this.length -= n;
+  }
+
+  async peek(n) {
+    if (!(await this._ensure(n))) return this._view(this.length);
+    return this._view(n);
+  }
+
+  async readExact(n) {
+    if (!(await this._ensure(n))) {
+      throw new Error(`Unexpected EOF: need ${n} bytes, got ${this.length}`);
+    }
+    const v = this._view(n);
+    this._drop(n);
+    return v;
+  }
+
+  /** Yield up to `n` bytes in bounded chunks (default 4 MiB). */
+  async *take(n, chunkLimit = 4 * 1024 * 1024) {
+    let remaining = n;
+    while (remaining > 0) {
+      if (this.length === 0) {
+        if (!(await this._pull())) throw new Error('Unexpected EOF while reading entry data');
+      }
+      const take = Math.min(remaining, chunkLimit, this.length);
+      const v = this._view(take);
+      this._drop(take);
+      remaining -= take;
+      yield v;
+    }
+  }
+
+  async skip(n) {
+    let remaining = n;
+    while (remaining > 0) {
+      if (this.length === 0) {
+        if (!(await this._pull())) return;
+      }
+      const take = Math.min(remaining, this.length);
+      this._drop(take);
+      remaining -= take;
+    }
+  }
+}
+
+/**
+ * Incremental blob upload sink: hashes every byte, buffers into registry-sized
+ * chunks and PATCHes them as they fill. Memory = one chunk (plus stream buffers).
+ */
+class _BlobSink {
+  constructor(client, name, knownDigest, contentType) {
+    this.client = client;
+    this.name = name;
+    this.knownDigest = knownDigest;
+    this.contentType = contentType;
+    this.hasher = new Sha256();
+    this.buf = new Uint8Array(client.chunkSize);
+    this.bufLen = 0;
+    this.offset = 0;
+    this.total = 0;
+    this.location = null;
+  }
+
+  async start() {
+    this.location = await this.client._initiateUpload(this.name);
+  }
+
+  async write(chunk) {
+    this.hasher.update(chunk);
+    this.total += chunk.byteLength;
+    let off = 0;
+    while (off < chunk.byteLength) {
+      const take = Math.min(chunk.byteLength - off, this.buf.byteLength - this.bufLen);
+      this.buf.set(chunk.subarray(off, off + take), this.bufLen);
+      this.bufLen += take;
+      off += take;
+      if (this.bufLen === this.buf.byteLength) await this._flush();
+    }
+  }
+
+  async _flush() {
+    if (this.bufLen === 0) return;
+    const start = this.offset;
+    const end = start + this.bufLen;
+    this.location = await this.client._patchChunkWithRetry(
+      this.location, this.buf.subarray(0, this.bufLen), start, end, -1,
+    );
+    this.offset = end;
+    this.bufLen = 0;
+  }
+
+  async finish() {
+    await this._flush();
+    const digest = `sha256:${this.hasher.hex()}`;
+    if (this.knownDigest && this.knownDigest !== digest) {
+      throw new Error(`Layer digest mismatch: expected ${this.knownDigest}, got ${digest}`);
+    }
+    await this.client._putUpload(this.location, digest, null, this.contentType);
+    return { digest, size: this.total };
+  }
 }
 
 // ---------- Minimal incremental SHA-256 (for streaming layer digesting) ----------
