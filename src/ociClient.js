@@ -49,6 +49,7 @@ export class OciClient {
     this.compressWorkers = Math.max(1, (compressWorkers | 0) || this.parallelism);
     this.uploadConcurrency = Math.max(1, (uploadConcurrency | 0) || this.parallelism);
     this._blobCache = new Map();
+    this._mountMissCache = new Set(); // 会话级: "repo|digest" 探测过且失败的 mount 候选, 不重复发请求
     this._workers = null;       // lazy worker pool (multi-core compression)
     this._workerQueue = [];      // pending jobs when all workers busy
     this._workerCount = 0;
@@ -299,11 +300,17 @@ export class OciClient {
    * @returns {Promise<{digest: string, tag: string, configDigest: string, layers: {digest:string,size:number}[]}>}
    */
   async uploadImage(file, { project, image, tag = 'latest', mountFrom }, onProgress = () => {}) {
+    const uploadStartTs = Date.now();
+    // Resolve cross-repo mount candidates ONCE: same image-name repos across all
+    // namespaces (auto, from _catalog) + user-specified repos. Downstream only
+    // ever sees a plain array.
+    const name0 = this._repoName(project, image);
+    const mountCandidates = await this._resolveMountCandidates(name0, image, mountFrom);
     // Outer gzip (`.tar.gz`): stream-decompress and upload layer-by-layer without
     // ever materializing the decompressed tar in memory. Plain tar keeps the
     // existing random-access path (fast index + parallel layer workers).
     if (typeof DecompressionStream !== 'undefined' && typeof CompressionStream !== 'undefined' && await this._isGzipFile(file)) {
-      return this._uploadGzipStreaming(file, { project, image, tag, mountFrom }, onProgress);
+      return this._uploadGzipStreaming(file, { project, image, tag, mountFrom: mountCandidates }, onProgress);
     }
     // 0) Transparently unwrap an outer gzip layer (e.g. `docker save | gzip`).
     const src = await this._unwrapGzip(file);
@@ -383,21 +390,23 @@ export class OciClient {
         const idx = next++;
         if (idx >= layerNames.length) return;
         const layerName = layerNames[idx];
-        layerStates[idx] = { digest: '', status: 'pending', bytes: 0, size: 0 };
+        layerStates[idx] = { digest: '', status: 'pending', bytes: 0, size: 0, startedAt: Date.now() };
         // 包装 onProgress: 每层 bytes 更新进 layerStates[idx] (docker push 式每层独立进度)
         const layerProgress = (p) => {
           if (p && p.layerBytes != null) { layerStates[idx].bytes = p.layerBytes; layerStates[idx].status = (p.phase === 'compressing') ? 'compressing' : 'uploading'; }
+          if (p && p.layerSize) layerStates[idx].size = p.layerSize;
           if (p && p.phase === 'uploaded') { layerStates[idx].status = 'done'; layerStates[idx].bytes = layerStates[idx].size; }
           if (p && p.phase === 'retrying') layerStates[idx].status = 'retrying';
           onProgress({ layerIndex: idx + 1, totalLayers: layerNames.length, layerBytes: p?.layerBytes ?? 0, totalBytes, phase: p?.phase, layerStates });
         };
         onProgress({ layerIndex: idx + 1, totalLayers: layerNames.length, layerBytes: 0, totalBytes, phase: 'uploading', layerStates });
         // 重试 3 次 (指数退避), 单层失败不断整个上传 (断点续传: 成功层缓存 digest, 重传跳过)
+        const layerStartTs = Date.now();
         let attempt = 0;
         while (true) {
           try {
-            layers[idx] = await this._ensureLayerBlob(name, kind, layerName, src, index, layerProgress, idx, layerNames.length, mountFrom);
-            layerStates[idx] = { digest: layers[idx].digest, status: layers[idx].mounted ? 'mounted' : 'done', bytes: layers[idx].size, size: layers[idx].size };
+            layers[idx] = await this._ensureLayerBlob(name, kind, layerName, src, index, layerProgress, idx, layerNames.length, mountCandidates);
+            layerStates[idx] = { digest: layers[idx].digest, status: layers[idx].mounted ? 'mounted' : 'done', bytes: layers[idx].size, size: layers[idx].size, elapsedMs: Date.now() - layerStartTs, startedAt: layerStartTs };
             onProgress({ layerIndex: idx + 1, totalLayers: layerNames.length, layerBytes: layers[idx].size, totalBytes, phase: 'uploaded', layerStates });
             break;
           } catch (err) {
@@ -431,10 +440,10 @@ export class OciClient {
     };
     const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
     const manifestDigest = `sha256:${await this._sha256Hex(manifestBytes)}`;
-    onProgress({ layerIndex: layerNames.length, totalLayers: layerNames.length, layerBytes: 0, totalBytes, phase: 'manifest', done: true });
+    onProgress({ layerIndex: layerNames.length, totalLayers: layerNames.length, layerBytes: 0, totalBytes, phase: 'manifest', done: true, elapsedMs: Date.now() - uploadStartTs });
     await this._putManifest(name, resolvedTag, manifestBytes);
 
-    return { manifestDigest, tag: resolvedTag };
+    return { manifestDigest, tag: resolvedTag, elapsedMs: Date.now() - uploadStartTs };
   }
 
   /** If the file is itself gzip-wrapped (e.g. `docker save | gzip`), decompress the outer layer
@@ -467,6 +476,7 @@ export class OciClient {
   async _uploadGzipStreaming(file, { project, image, tag = 'latest', mountFrom }, onProgress = () => {}) {
     const name = this._repoName(project, image);
     const totalBytes = file.size || 0;
+    const uploadStartTs = Date.now();
 
     onProgress({ layerIndex: 0, totalLayers: 0, layerBytes: 0, totalBytes, phase: 'scanning' });
 
@@ -493,13 +503,17 @@ export class OciClient {
       const idx = entryToIndex.get(entryName);
       if (idx == null) return false; // not a layer we need -> parser skips it
       const layer = plan.layers[idx];
-      layerStates[idx] = { digest: '', status: 'compressing', bytes: 0, size: 0 };
+      const layerStartTs = Date.now();
+      // size = 原始层大小: 压缩阶段 UI 可用 bytes/size 估算层内进度
+      // startedAt: UI 用它实时走秒显示层耗时
+      layerStates[idx] = { digest: '', status: 'compressing', bytes: 0, size, startedAt: layerStartTs };
       onProgress({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'compressing', layerStates });
       const desc = await this._streamLayerToRegistry(name, layer, data, size, (sent, phase) => {
         layerStates[idx] = { ...(layerStates[idx] || {}), status: phase, bytes: sent };
         onProgress({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase, layerStates });
       }, mountFrom);
-      layerStates[idx] = { digest: desc.digest, status: desc.mounted ? 'mounted' : 'done', bytes: desc.size, size: desc.size };
+      const elapsedMs = Date.now() - layerStartTs;
+      layerStates[idx] = { digest: desc.digest, status: desc.mounted ? 'mounted' : 'done', bytes: desc.size, size: desc.size, elapsedMs, startedAt: layerStartTs };
       onProgress({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: desc.size, totalBytes, phase: 'uploaded', layerStates });
       doneByEntry.set(entryName, desc);
       return true;
@@ -525,10 +539,10 @@ export class OciClient {
     };
     const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
     const manifestDigest = `sha256:${await this._sha256Hex(manifestBytes)}`;
-    onProgress({ layerIndex: plan.layers.length, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'manifest', done: true });
+    onProgress({ layerIndex: plan.layers.length, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'manifest', done: true, elapsedMs: Date.now() - uploadStartTs });
     await this._putManifest(name, plan.resolvedTag, manifestBytes);
 
-    return { manifestDigest, tag: plan.resolvedTag };
+    return { manifestDigest, tag: plan.resolvedTag, elapsedMs: Date.now() - uploadStartTs };
   }
 
   /** Pass 1 of the streaming path: walk tar headers, keep small JSON payloads
@@ -804,11 +818,11 @@ export class OciClient {
       // Already compressed -> upload bytes as-is, digest = sha256 of the (gzipped) bytes.
       const bytes = await this._readEntryBytes(file, entry);
       const digest = `sha256:${await this._sha256Hex(bytes)}`;
-      onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: 0, totalBytes, phase: 'uploading', skippedGzip: true });
+      onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: 0, totalBytes, phase: 'uploading', skippedGzip: true, layerSize: bytes.byteLength });
       const st = await this._ensureBlobChunked(
         name, digest, bytes, bytes.byteLength,
         'application/vnd.oci.image.layer.v1.tar+gzip',
-        (sent) => onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: sent, totalBytes, phase: 'uploading' }),
+        (sent) => onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: sent, totalBytes, phase: 'uploading', layerSize: bytes.byteLength }),
         mountFrom,
       );
       return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest, size: bytes.byteLength, mounted: st === 'mounted' };
@@ -821,7 +835,7 @@ export class OciClient {
     const st = await this._ensureBlobChunked(
       name, layerDigest, blob, size,
       'application/vnd.oci.image.layer.v1.tar+gzip',
-      (sent) => onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: sent, totalBytes, phase: 'uploading' }),
+      (sent) => onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: sent, totalBytes, phase: 'uploading', layerSize: size }),
       mountFrom,
     );
     return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest: layerDigest, size, mounted: st === 'mounted' };
@@ -887,35 +901,83 @@ export class OciClient {
     return false;
   }
 
+  /** Resolve the cross-repo mount candidate list:
+   *  1) auto: every repo in _catalog whose image name (last path segment) equals
+   *     the target image name — same name across different namespaces/projects;
+   *  2) plus the repos the user typed in the 跨仓库复用 field.
+   *  The target repo itself is excluded (already covered by the HEAD check).
+   *  Catalog failure (404/403/network) silently degrades to the manual list only. */
+  async _resolveMountCandidates(name, image, manualRepos) {
+    const set = new Set();
+    const base = String(image || '').split('/').pop();
+    if (base) {
+      try {
+        const cat = await this.listRepositories();
+        for (const r of cat?.repositories || []) {
+          if (r && r !== name && r.split('/').pop() === base) set.add(r);
+        }
+      } catch { /* catalog unavailable -> auto part skipped */ }
+    }
+    for (const r of manualRepos || []) {
+      if (r && r !== name) set.add(r);
+    }
+    return [...set];
+  }
+
   /** Cross-repo blob mount (zero transfer):
    *  POST /v2/<name>/blobs/uploads/?mount=<digest>&from=<repo>
    *  201 = mounted, done. 202 = mount failed but the registry opened a normal
    *  upload session -> DELETE it (best effort) to avoid leaking, try next candidate.
-   *  404/401/403 = candidate repo unusable, try next. Returns true on success. */
+   *  404/401/403 = candidate repo unusable, try next. Returns true on success.
+   *  Few candidates (<=3, user-typed) are probed sequentially; many (auto-discovered)
+   *  in parallel, so one layer costs ~one round-trip regardless of candidate count. */
   async _tryMountBlob(name, digest, fromRepos) {
-    const ref = digest.startsWith('sha256:') ? digest : `sha256:${digest}`;
-    for (const from of fromRepos || []) {
-      if (!from || from === name) continue; // same repo is already covered by the HEAD check
-      const url = `${this.baseUrl}/${name}/blobs/uploads/?mount=${ref}&from=${from}`;
-      let res;
-      try {
-        res = await fetch(url, { method: 'POST', headers: this._headers(), body: '', signal: this.abortSignal });
-      } catch (err) {
-        if (err?.name === 'AbortError') throw err; // 用户主动中止，立即传播
-        continue; // 单个候选网络抖动 -> 试下一个
-      }
-      if (res.status === 201) return true;
-      if (res.status === 202) {
-        const loc = res.headers.get('Location');
-        if (loc) {
-          try {
-            await fetch(this._resolveLocation(loc), { method: 'DELETE', headers: this._headers(), signal: this.abortSignal });
-          } catch { /* best effort */ }
-        }
-        continue;
-      }
-      // 404/401/403 等 -> 该候选不可用，试下一个
+    const candidates = (fromRepos || []).filter((f) => f && f !== name);
+    if (!candidates.length) return false;
+    if (candidates.length <= 3) return this._tryMountBlobSeq(name, digest, candidates);
+    return this._tryMountBlobParallel(name, digest, candidates);
+  }
+
+  async _tryMountBlobSeq(name, digest, candidates) {
+    for (const from of candidates) {
+      if (await this._mountProbe(name, digest, from)) return true;
     }
+    return false;
+  }
+
+  async _tryMountBlobParallel(name, digest, candidates) {
+    const results = await Promise.allSettled(candidates.map((from) => this._mountProbe(name, digest, from)));
+    if (this.abortSignal?.aborted) {
+      throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+    }
+    return results.some((r) => r.status === 'fulfilled' && r.value === true);
+  }
+
+  /** Probe one candidate repo. Definitive misses are cached for the session. */
+  async _mountProbe(name, digest, from) {
+    const ref = digest.startsWith('sha256:') ? digest : `sha256:${digest}`;
+    const key = `${from}|${ref}`;
+    if (this._mountMissCache.has(key)) return false;
+    const url = `${this.baseUrl}/${name}/blobs/uploads/?mount=${ref}&from=${from}`;
+    let res;
+    try {
+      res = await fetch(url, { method: 'POST', headers: this._headers(), body: '', signal: this.abortSignal });
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err; // 用户主动中止，立即传播
+      return false; // 瞬时网络抖动 -> 不缓存, 跳过该候选
+    }
+    if (res.status === 201) return true;
+    if (res.status === 202) {
+      // mount failed, but a session was opened -> close it (best effort)
+      const loc = res.headers.get('Location');
+      if (loc) {
+        try {
+          await fetch(this._resolveLocation(loc), { method: 'DELETE', headers: this._headers(), signal: this.abortSignal });
+        } catch { /* best effort */ }
+      }
+    }
+    // 202/404/401/403 等确定性响应 -> 缓存失败, 本会话不再探测该组合
+    this._mountMissCache.add(key);
     return false;
   }
 

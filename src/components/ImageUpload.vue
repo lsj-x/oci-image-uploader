@@ -81,7 +81,7 @@
         <div class="iu-field">
           <label class="iu-label">跨仓库复用（可选）</label>
           <input v-model.trim="mountFrom" type="text" placeholder="testproj/base, testproj/common" :disabled="uploading" class="iu-input" />
-          <div class="iu-sub-label">同 registry 其他 repo 里已有的层，用 mount 零传输复用（逗号分隔）</div>
+          <div class="iu-sub-label">默认自动搜索所有项目里同名镜像的 repo（mount 零传输复用）；可在此额外指定 repo（逗号分隔）</div>
         </div>
 
         <div class="iu-field">
@@ -139,7 +139,7 @@
           </div>
           <div class="iu-bar"><div class="iu-bar-fill" :style="{ width: percent + '%' }"></div></div>
           <div class="iu-progress-info">
-            <div>已传 {{ formatBytes(progress.layerBytes) }} / 共 {{ progress.totalLayers }} 层</div>
+            <div>已传 {{ formatBytes(uploadedBytes) }} / 共 {{ progress.totalLayers }} 层 · 已用 {{ elapsedText }}</div>
             <div v-if="speedText">速率 {{ speedText }} · {{ etaText }}</div>
           </div>
           <!-- docker push 式: 每层一行独立进度条 (digest 前缀 + 进度条 + 百分比/速率) -->
@@ -152,13 +152,13 @@
               </span>
               <div class="iu-layer-bar"><div class="iu-layer-bar-fill" :style="{ width: layerPct(ls) + '%' }"></div></div>
               <span class="iu-layer-pct">
-                <template v-if="ls && ls.status === 'done'">✔ 完成</template>
+                <template v-if="ls && ls.status === 'done'">✔ 完成<template v-if="ls.elapsedMs != null"> · {{ fmtMs(ls.elapsedMs) }}</template></template>
                 <template v-else-if="ls && ls.status === 'skipped'">⊘ 已存在</template>
-                <template v-else-if="ls && ls.status === 'mounted'">⚡ 已复用(mount)</template>
-                <template v-else-if="ls && ls.status === 'compressing'">⚙ 压缩中…</template>
+                <template v-else-if="ls && ls.status === 'mounted'">⚡ 已复用(mount)<template v-if="ls.elapsedMs != null"> · {{ fmtMs(ls.elapsedMs) }}</template></template>
+                <template v-else-if="ls && ls.status === 'compressing'">⚙ 压缩中…<template v-if="ls.startedAt"> · {{ layerElapsedText(ls) }}</template></template>
                 <template v-else-if="ls && ls.status === 'failed'">✕ 失败</template>
                 <template v-else-if="ls && ls.status === 'retrying'">↻ 重试中…</template>
-                <template v-else-if="ls && ls.size">{{ layerPct(ls) }}% ({{ formatBytes(ls.bytes||0) }}/{{ formatBytes(ls.size) }})</template>
+                <template v-else-if="ls && ls.size">{{ layerPct(ls) }}% ({{ formatBytes(ls.bytes||0) }}/{{ formatBytes(ls.size) }})<template v-if="ls.startedAt"> · {{ layerElapsedText(ls) }}</template></template>
                 <template v-else>…</template>
               </span>
             </div>
@@ -166,7 +166,7 @@
         </div>
 
         <div v-if="digest" class="iu-result iu-success">
-          <div><b>✅ 上传成功</b></div>
+          <div><b>✅ 上传成功</b><span v-if="totalElapsed" class="iu-elapsed"> · 总耗时 {{ fmtMs(totalElapsed) }}</span></div>
           <div class="iu-digest">{{ digest }}</div>
         </div>
         <div v-if="validationError" class="iu-result iu-warn">⚠️ {{ validationError }}</div>
@@ -209,6 +209,7 @@ const password = ref('');
 const uploading = ref(false);
 const digest = ref('');
 const errorMsg = ref('');
+const totalElapsed = ref(0); // 上传总耗时 (ms)
 let abortCtrl = null; // AbortController (script 作用域, 模板可访问 abortCtrl?.abort())
 const progress = reactive({
   layerIndex: 0,
@@ -223,40 +224,89 @@ const progress = reactive({
 let startTs = 0; // 上传开始时间
 const speedSamples = []; // {t, pct} 用于算速率
 
-// 整体百分比（已完成层数 + 当前层进度）
+// 每 100ms tick 一次的响应式时钟: 驱动"已用/层耗时"实时走秒显示
+// (显示精度 0.1s, 100ms tick 让小数位平滑递增而不是每秒跳 1.0s)
+const nowTs = ref(0);
+let tickTimer = null;
+function startTicker() {
+  stopTicker();
+  nowTs.value = Date.now();
+  tickTimer = setInterval(() => { nowTs.value = Date.now(); }, 100);
+}
+function stopTicker() {
+  if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+}
+
+// 整体百分比: 按各层实际状态累加。
+// 注意: gzip 流式路径按 tar 内顺序处理层, 与 manifest 顺序不同, layerIndex 会跳变,
+// 不能用 "layerIndex-1 = 已完成层数" 推算 (那会让总进度倒退)。
+// 每层进度取高水位 (只增不减), 保证总进度单调。
+let layerFracHw = [];
+function layerFrac(ls) {
+  if (!ls) return 0;
+  if (ls.status === 'done' || ls.status === 'mounted' || ls.status === 'skipped') return 1;
+  if (ls.size > 0) return Math.min(1, (ls.bytes || 0) / ls.size);
+  return 0;
+}
 const percent = computed(() => {
   if (progress.phase === 'manifest') return 100;
-  const total = progress.totalLayers || 0;
+  const states = progress.layerStates || [];
+  const total = progress.totalLayers || states.length;
   if (total === 0) {
     if (progress.totalBytes > 0) return Math.floor((progress.layerBytes / progress.totalBytes) * 100);
     return 0;
   }
-  // layerIndex = 当前正在处理的层(1-based)。completed = layerIndex - 1。
-  // 当前层进度 = layerBytes/该层总字节; 但 layerBytes 在 compressing/uploading 时是当前层已传字节,
-  // 完成时为 size。用"已完成层 + 当前层比例"。
-  const completed = progress.phase === 'uploaded' ? progress.layerIndex : (progress.layerIndex - 1);
-  // 当前层内进度: 简化用 0.5 (压/传中) —— 或若 layerBytes 已知且 > 0 则视为接近完成
-  const curFrac = progress.layerBytes > 0 ? 1 : 0.5;
-  const pct = ((completed + curFrac) / total) * 100;
-  return Math.max(0, Math.min(100, Math.floor(pct)));
+  let done = 0;
+  for (let i = 0; i < total; i++) {
+    const f = layerFrac(states[i]);
+    if (f > (layerFracHw[i] || 0)) layerFracHw[i] = f;
+    done += layerFracHw[i] || 0;
+  }
+  return Math.min(99, Math.floor((done / total) * 100));
+});
+
+// 已传总字节 (各层: 完成层算 size, 进行中算 bytes)
+const uploadedBytes = computed(() => {
+  let sum = 0;
+  for (const ls of progress.layerStates || []) {
+    if (!ls) continue;
+    if (ls.status === 'done' || ls.status === 'mounted' || ls.status === 'skipped') sum += ls.size || 0;
+    else sum += ls.bytes || 0;
+  }
+  return sum;
 });
 
 // 预计剩余时间 (ETA): 基于已耗时 + 当前百分比推算
 const etaText = computed(() => {
   if (!progress.phase || progress.phase === 'manifest') return '';
   if (percent.value >= 100) return '完成中...';
-  const elapsed = (Date.now() - startTs) / 1000; // 秒
+  const elapsed = (nowTs.value - startTs) / 1000; // 秒 (nowTs 每秒 tick, 驱动重算)
   if (percent.value < 1) return '计算中...';
   const remaining = elapsed * (100 - percent.value) / percent.value;
   if (!isFinite(remaining) || remaining <= 0) return '';
   return '预计还需 ' + fmtDuration(remaining);
 });
 
+// 已用时间: 上传中实时走秒 (nowTs 每秒 tick), 完成后冻结为最终总耗时
+const elapsedText = computed(() => {
+  if (!startTs) return '';
+  if (totalElapsed.value > 0) return fmtMs(totalElapsed.value); // 冻结
+  return fmtMs(Math.max(0, nowTs.value - startTs)); // 实时
+});
+
+// 单层耗时: 完成层用最终 elapsedMs (冻结), 进行中用 nowTs - startedAt (实时走秒)
+function layerElapsedText(ls) {
+  if (!ls) return '';
+  if (ls.elapsedMs != null) return fmtMs(ls.elapsedMs);
+  if (ls.startedAt) return fmtMs(Math.max(0, nowTs.value - ls.startedAt));
+  return '';
+}
+
 // 当前速率 (已传总字节 / 已耗时)
 const speedText = computed(() => {
   if (!progress.phase || startTs === 0) return '';
-  const elapsed = (Date.now() - startTs) / 1000;
-  const sent = progress.totalBytes * percent.value / 100;
+  const elapsed = (nowTs.value - startTs) / 1000;
+  const sent = uploadedBytes.value;
   if (elapsed < 0.3 || sent <= 0) return '';
   return formatBytes(sent / elapsed) + '/s';
 });
@@ -265,6 +315,15 @@ function fmtDuration(sec) {
   if (sec < 60) return Math.ceil(sec) + ' 秒';
   if (sec < 3600) return Math.floor(sec / 60) + ' 分 ' + Math.ceil(sec % 60) + ' 秒';
   return Math.floor(sec / 3600) + ' 时 ' + Math.ceil((sec % 3600) / 60) + ' 分';
+}
+
+// 毫秒 -> 人类可读 (850ms / 1.2s / 1m23s)
+function fmtMs(ms) {
+  if (ms == null || !isFinite(ms)) return '';
+  if (ms < 1000) return Math.round(ms) + 'ms';
+  const s = ms / 1000;
+  if (s < 60) return s.toFixed(1) + 's';
+  return Math.floor(s / 60) + 'm' + Math.ceil(s % 60) + 's';
 }
 
 // phase 中文映射
@@ -367,11 +426,10 @@ function formatBytes(bytes) {
 // docker push 式每层百分比
 function layerPct(ls) {
   if (!ls) return 0;
-  if (ls.status === 'done' || ls.status === 'skipped') return 100;
+  if (ls.status === 'done' || ls.status === 'skipped' || ls.status === 'mounted') return 100;
   if (ls.status === 'failed') return 0;
-  // 进行中/重试: 用全局 percent (当前层进度), 压缩阶段无精确百分比显示 '压缩中'
-  if (ls.status === 'uploading') return percent.value;
-  return 0; // pending
+  if (ls.size > 0) return Math.min(100, Math.floor(((ls.bytes || 0) / ls.size) * 100));
+  return 0; // pending / 压缩中(size 未知)
 }
 
 // 重置进度
@@ -381,6 +439,9 @@ function resetProgress() {
   progress.layerBytes = 0;
   progress.totalBytes = 0;
   progress.phase = '';
+  progress.layerStates = [];
+  layerFracHw = [];
+  totalElapsed.value = 0;
 }
 
 // 点击上传
@@ -430,6 +491,7 @@ async function handleUpload() {
   uploading.value = true;
   resetProgress();
   startTs = Date.now();
+  startTicker(); // 每秒 tick: 驱动"已用/层耗时"实时走秒
 
   try {
     // Build auth config from UI mode.
@@ -458,10 +520,12 @@ async function handleUpload() {
         progress.totalBytes = p.totalBytes ?? 0;
         progress.phase = p.phase || '';
         if (p.layerStates) progress.layerStates = p.layerStates.slice();
+        if (p.elapsedMs != null) totalElapsed.value = p.elapsedMs;
       },
     );
 
     digest.value = typeof result === 'string' ? result : (result?.digest || JSON.stringify(result));
+    totalElapsed.value = result?.elapsedMs || (Date.now() - startTs);
     progress.phase = 'manifest';
     progress.layerBytes = progress.totalBytes;
   } catch (err) {
@@ -473,6 +537,7 @@ async function handleUpload() {
     }
   } finally {
     cleanup(); // 移除 beforeunload 监听
+    stopTicker(); // 停止走秒: 总耗时冻结为最终值
     uploading.value = false;
   }
 }
@@ -576,6 +641,7 @@ async function handleUpload() {
 .iu-warn { background: #fff8e6; border: 1px solid #f2dd9b; color: #8a6d1a; }
 .iu-error { background: #fdecec; border: 1px solid #f2caca; color: #c53030; }
 .iu-digest { font-family: "SF Mono", Consolas, monospace; font-size: 12px; margin-top: 4px; color: #425062; }
+.iu-elapsed { color: #8b95a5; font-size: 12px; font-weight: 400; }
 /* docker push 式: 每层一行独立进度条 */
 .iu-layerlist { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; max-height: 240px; overflow-y: auto; }
 .iu-layer-row {
