@@ -253,7 +253,7 @@ import { ref, reactive, computed, onMounted } from 'vue';
 import { OciClient } from './ociClient.js';
 
 // ===== 状态 =====
-const baseUrl = ref('http://127.0.0.1:8080/v2'); // 固定本地 registry
+const baseUrl = ref('/v2'); // 相对路径，随页面主机/端口自动适配（同上传页）
 const authType = ref('basic');
 const username = ref('admin');
 const password = ref('harbor123');
