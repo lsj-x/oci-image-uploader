@@ -513,7 +513,12 @@ async function selectImage(img) {
     }
     configLoading.value = false;
   } catch (err) {
-    errorMsg.value = err?.message || String(err);
+    if (err?.name === 'AbortError' || (err?.message && err.message.includes('aborted'))) {
+      errorMsg.value = '操作已中断';
+    } else {
+      errorMsg.value = err?.message || String(err);
+    }
+    view.value = 'tags';  // 查看详情失败，回到列表
   } finally {
     loading.value = false;
   }

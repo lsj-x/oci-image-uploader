@@ -404,6 +404,22 @@ export class OciClient {
     return h;
   }
 
+  /** 带重试的 fetch (指数退避)，用于 registry 管理 API，网络抖动时自动重试。 */
+  async _fetchWithRetry(url, opts = {}) {
+    let lastErr;
+    for (let attempt = 1; attempt <= this.maxRetries; attempt++) {
+      try {
+        return await fetch(url, { ...opts, signal: this.abortSignal });
+      } catch (err) {
+        lastErr = err;
+        if (err?.name === 'AbortError') throw err; // 用户主动中止，不重试
+        if (attempt === this.maxRetries) break;
+        await this._sleep(300 * attempt);
+      }
+    }
+    throw lastErr;
+  }
+
   async _checkBlobExists(name, digest) {
     // HEAD /v2/<name>/blobs/sha256:<digest> - 200 means already present
     const ref = digest.startsWith('sha256:') ? digest : `sha256:${digest}`;
@@ -546,7 +562,7 @@ export class OciClient {
   /** GET /v2/_catalog -> { repositories: [...] } */
   async listRepositories() {
     const url = `${this.baseUrl}/_catalog`;
-    const res = await fetch(url, { method: 'GET', headers: this._headers(), signal: this.abortSignal });
+    const res = await this._fetchWithRetry(url, { method: 'GET', headers: this._headers() });
     if (!res.ok) throw new Error(`Catalog failed (${res.status})`);
     return res.json();
   }
@@ -554,7 +570,7 @@ export class OciClient {
   /** GET /v2/{name}/tags/list -> { name, tags: [...] } */
   async listTags(name) {
     const url = `${this.baseUrl}/${encodeURIComponent(name)}/tags/list`;
-    const res = await fetch(url, { method: 'GET', headers: this._headers(), signal: this.abortSignal });
+    const res = await this._fetchWithRetry(url, { method: 'GET', headers: this._headers() });
     if (!res.ok) throw new Error(`Tags list failed (${res.status})`);
     return res.json();
   }
@@ -562,12 +578,11 @@ export class OciClient {
   /** GET /v2/{name}/manifests/{reference} -> { manifest, digest } */
   async getManifest(name, reference) {
     const url = `${this.baseUrl}/${encodeURIComponent(name)}/manifests/${encodeURIComponent(reference)}`;
-    const res = await fetch(url, {
+    const res = await this._fetchWithRetry(url, {
       method: 'GET',
       headers: this._headers({
         'Accept': 'application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json',
       }),
-      signal: this.abortSignal,
     });
     if (!res.ok) throw new Error(`Get manifest failed (${res.status})`);
     const body = await res.json();
@@ -578,7 +593,7 @@ export class OciClient {
   /** DELETE /v2/{name}/manifests/{reference} -> 202 Accepted */
   async deleteManifest(name, reference) {
     const url = `${this.baseUrl}/${encodeURIComponent(name)}/manifests/${encodeURIComponent(reference)}`;
-    const res = await fetch(url, { method: 'DELETE', headers: this._headers(), signal: this.abortSignal });
+    const res = await this._fetchWithRetry(url, { method: 'DELETE', headers: this._headers() });
     if (!(res.status === 202 || res.status === 200 || res.status === 204)) {
       const t = await res.text().catch(() => '');
       throw new Error(`Delete manifest failed (${res.status}): ${t}`);
@@ -599,7 +614,7 @@ export class OciClient {
   async getConfig(name, digest) {
     const ref = digest.startsWith('sha256:') ? digest : `sha256:${digest}`;
     const url = `${this.baseUrl}/${encodeURIComponent(name)}/blobs/${encodeURIComponent(ref)}`;
-    const res = await fetch(url, { method: 'GET', headers: this._headers(), signal: this.abortSignal });
+    const res = await this._fetchWithRetry(url, { method: 'GET', headers: this._headers() });
     if (!res.ok) throw new Error(`Get config failed (${res.status})`);
     return res.json();
   }
