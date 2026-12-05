@@ -1,17 +1,17 @@
-version: "3.8"
+version: "3.5"
 
 services:
   # ------------------------------------------------------------
   # zot —— OCI Registry（镜像存储后端）
   # ------------------------------------------------------------
   zot:
-    image: lsj171/zot:latest
+    image: gh.gh-proxy.cn/lsj171/zot:latest
     container_name: zot
     ports:
-      - "5000:5000"
+      - "5001:5000"
     volumes:
       - ./zot/config.json:/etc/zot/config.json:ro
-      - zot-data:/var/lib/zot
+      - ./zot-data:/var/lib/zot
     restart: unless-stopped
 
   # ------------------------------------------------------------
@@ -21,17 +21,14 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    image: oci-image-uploader:latest
+    image: gh.gh-proxy.cn/lsj171/oci-image-uploader:latest
     container_name: oci-image-uploader
     ports:
-      - "${PORT:-8080}:80"
+      - "${PORT:-8081}:80"
+    volumes:
+      # 挂载 Nginx 配置：改完 docker compose restart 即可生效，无需重建镜像
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
     restart: unless-stopped
     depends_on:
       - zot
     # 前端通过 Nginx 反代 /v2/ 到 zot:5000，浏览器只需访问前端端口即可
-    environment:
-      - VITE_BASE_URL=/v2
-
-volumes:
-  zot-data:
-    driver: local

@@ -3,3 +3,6 @@ dist/
 .env
 *.local
 .DS_Store
+
+# zot registry runtime data (bind mount)
+docker/zot-data/

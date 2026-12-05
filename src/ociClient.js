@@ -726,7 +726,7 @@ export class OciClient {
 
   /** 分块压缩: chunks 是主线程按 64MB 切的 ArrayBuffer[], Worker 拼接压缩。返回 {digest, compressed} 或 null。 */
   _poolGzipChunks(chunks) {
-    if (typeof Worker === 'undefined' || typeof crypto === 'undefined') return Promise.resolve(null);
+    if (typeof Worker === 'undefined' || typeof crypto === 'undefined' || !crypto.subtle) return Promise.resolve(null);
     this._ensureWorkers();
     const bufs = chunks.map(c => c.buffer);
     return new Promise((resolve) => {
@@ -738,7 +738,7 @@ export class OciClient {
   /** Run gzip+digest for a raw layer ArrayBuffer in the worker pool (N workers = N cores).
    *  Returns { digest, compressed } or null (fallback to single-thread). */
   _poolGzipAndDigest(raw) {
-    if (typeof Worker === 'undefined' || typeof crypto === 'undefined') return Promise.resolve(null);
+    if (typeof Worker === 'undefined' || typeof crypto === 'undefined' || !crypto.subtle) return Promise.resolve(null);
     this._ensureWorkers();
     const buf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength); // detached
     return new Promise((resolve) => {
@@ -772,7 +772,7 @@ export class OciClient {
   async _gzipAndDigest(file, entry, onBytes) {
     // 多核 Worker 路径: 分块读 entry (64MB/块) 逐块喂 Worker, 主线程 raw 峰值降到 64MB
     // (而非整层), 避免大镜像 (如 10GB 层) 爆主线程内存。
-    if (this.compressWorkers > 1 && typeof Worker !== 'undefined' && typeof crypto !== 'undefined') {
+    if (this.compressWorkers > 1 && typeof Worker !== 'undefined' && typeof crypto !== 'undefined' && crypto.subtle) {
       const CHUNK = 64 * 1024 * 1024;
       const chunks = [];
       for (let off = 0; off < entry.size; off += CHUNK) {
@@ -814,8 +814,16 @@ export class OciClient {
     const buf = arrayBufferOrUint8 instanceof Uint8Array
       ? arrayBufferOrUint8.buffer.slice(arrayBufferOrUint8.byteOffset, arrayBufferOrUint8.byteOffset + arrayBufferOrUint8.byteLength)
       : arrayBufferOrUint8;
-    const hash = await crypto.subtle.digest('SHA-256', buf);
-    return this._hex(new Uint8Array(hash));
+    // Web Crypto (crypto.subtle) is only available in secure contexts (https / localhost).
+    // Plain-HTTP LAN deployments (e.g. http://10.x.x.x:8081) don't have it -> fall back to
+    // the built-in pure-JS SHA-256 so uploads still work.
+    if (typeof crypto !== 'undefined' && crypto.subtle) {
+      const hash = await crypto.subtle.digest('SHA-256', buf);
+      return this._hex(new Uint8Array(hash));
+    }
+    const hasher = new Sha256();
+    hasher.update(new Uint8Array(buf));
+    return hasher.hex();
   }
 
   _hex(bytes) {
