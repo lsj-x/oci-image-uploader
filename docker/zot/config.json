@@ -9,10 +9,5 @@
   },
   "log": {
     "level": "info"
-  },
-  "auth": {
-    "htpasswd": {
-      "path": "/etc/zot/htpasswd"
-    }
   }
 }

@@ -9,14 +9,8 @@ services:
     container_name: zot
     ports:
       - "5000:5000"
-    # 容器启动时自动生成默认账号密码 htpasswd（admin / admin123）
-    entrypoint: ["/bin/sh", "-c"]
-    command: >
-      echo 'admin:$(openssl passwd -6 admin123)' > /etc/zot/htpasswd &&
-      echo '默认账号：admin / 密码：admin123' &&
-      exec zot-server serve --config /etc/zot/config.json
     volumes:
-      - ./docker/zot/config.json:/etc/zot/config.json:ro
+      - ./zot/config.json:/etc/zot/config.json:ro
       - zot-data:/var/lib/zot
     restart: unless-stopped
 
