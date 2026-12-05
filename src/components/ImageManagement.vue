@@ -296,7 +296,7 @@ const delTagRef = ref('');
 
 const fullImageUrl = computed(() => {
   if (!selectedImage.value) return '';
-  return `${baseUrl.value}/v2/${selectedImage.value.name}/manifests/${selectedImage.value.tag}`;
+  return `${baseUrl.value}/${selectedImage.value.name}/manifests/${selectedImage.value.tag}`;
 });
 
 // 数组/对象文本化

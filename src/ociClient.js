@@ -398,6 +398,21 @@ export class OciClient {
     return `${p}/${i}`;
   }
 
+  /** OCI distribution spec: repo name may contain '/'. Encode each segment
+   *  separately and keep the slashes (zot returns 404 for %2F-encoded names). */
+  _repoPath(name) {
+    return String(name || '')
+      .split('/')
+      .filter(Boolean)
+      .map(encodeURIComponent)
+      .join('/');
+  }
+
+  /** Digest refs contain ':' (sha256:...); zot rejects %3A, keep it literal. */
+  _refPath(ref) {
+    return encodeURIComponent(String(ref || '')).replace(/%3A/gi, ':');
+  }
+
   _headers(extra = {}) {
     const h = { ...extra };
     if (this._authHeader) h['Authorization'] = this._authHeader;
@@ -569,7 +584,7 @@ export class OciClient {
 
   /** GET /v2/{name}/tags/list -> { name, tags: [...] } */
   async listTags(name) {
-    const url = `${this.baseUrl}/${encodeURIComponent(name)}/tags/list`;
+    const url = `${this.baseUrl}/${this._repoPath(name)}/tags/list`;
     const res = await this._fetchWithRetry(url, { method: 'GET', headers: this._headers() });
     if (!res.ok) throw new Error(`Tags list failed (${res.status})`);
     return res.json();
@@ -577,7 +592,7 @@ export class OciClient {
 
   /** GET /v2/{name}/manifests/{reference} -> { manifest, digest } */
   async getManifest(name, reference) {
-    const url = `${this.baseUrl}/${encodeURIComponent(name)}/manifests/${encodeURIComponent(reference)}`;
+    const url = `${this.baseUrl}/${this._repoPath(name)}/manifests/${this._refPath(reference)}`;
     const res = await this._fetchWithRetry(url, {
       method: 'GET',
       headers: this._headers({
@@ -592,7 +607,7 @@ export class OciClient {
 
   /** DELETE /v2/{name}/manifests/{reference} -> 202 Accepted */
   async deleteManifest(name, reference) {
-    const url = `${this.baseUrl}/${encodeURIComponent(name)}/manifests/${encodeURIComponent(reference)}`;
+    const url = `${this.baseUrl}/${this._repoPath(name)}/manifests/${this._refPath(reference)}`;
     const res = await this._fetchWithRetry(url, { method: 'DELETE', headers: this._headers() });
     if (!(res.status === 202 || res.status === 200 || res.status === 204)) {
       const t = await res.text().catch(() => '');
@@ -613,7 +628,7 @@ export class OciClient {
   /** GET /v2/{name}/blobs/{digest} -> config JSON (for build info) */
   async getConfig(name, digest) {
     const ref = digest.startsWith('sha256:') ? digest : `sha256:${digest}`;
-    const url = `${this.baseUrl}/${encodeURIComponent(name)}/blobs/${encodeURIComponent(ref)}`;
+    const url = `${this.baseUrl}/${this._repoPath(name)}/blobs/${this._refPath(ref)}`;
     const res = await this._fetchWithRetry(url, { method: 'GET', headers: this._headers() });
     if (!res.ok) throw new Error(`Get config failed (${res.status})`);
     return res.json();
@@ -622,7 +637,7 @@ export class OciClient {
   /** HEAD /v2/{name}/blobs/{digest} -> { exists, size, contentType } */
   async getBlobInfo(name, digest) {
     const ref = digest.startsWith('sha256:') ? digest : `sha256:${digest}`;
-    const url = `${this.baseUrl}/${encodeURIComponent(name)}/blobs/${encodeURIComponent(ref)}`;
+    const url = `${this.baseUrl}/${this._repoPath(name)}/blobs/${this._refPath(ref)}`;
     const res = await fetch(url, { method: 'HEAD', headers: this._headers(), signal: this.abortSignal });
     if (res.status === 404) return { exists: false };
     if (!res.ok) throw new Error(`Blob info failed (${res.status})`);
