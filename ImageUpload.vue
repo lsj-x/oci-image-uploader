@@ -1,0 +1,563 @@
+<template>
+  <div class="iu">
+    <div class="iu-card">
+      <!-- 头部 -->
+      <div class="iu-head">
+        <div class="iu-title">
+          <span class="iu-title-ic">📦</span>
+          <div>
+            <div class="iu-title-txt">Docker 镜像上传</div>
+            <div class="iu-title-sub">浏览器直接传 OCI · 流式压缩 · 多核并行</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 基本信息区 -->
+      <div class="iu-body">
+        <div class="iu-field">
+          <label class="iu-label">镜像文件（docker-archive / OCI .tar）</label>
+          <div class="iu-file">
+            <input ref="fileInput" type="file" accept=".tar,.tar.gz,.tgz" :disabled="uploading" @change="onFileChange" style="display:none" />
+            <div
+              class="iu-file-box"
+              :class="{ 'has-file': file }"
+              @click="!uploading && fileInput.click()"
+            >
+              <template v-if="file">
+                <div class="iu-file-ic">📦</div>
+                <div class="iu-file-name">{{ file.name }}</div>
+                <div class="iu-file-size">{{ formatBytes(file.size) }} · 重新选择</div>
+              </template>
+              <template v-else>
+                <div class="iu-file-ic">⬆️</div>
+                <div class="iu-file-name">点击选择 .tar 文件</div>
+                <div class="iu-file-size">docker save / ctr export</div>
+              </template>
+            </div>
+          </div>
+        </div>
+
+        <!-- 预览卡片 -->
+        <div v-if="preview.layerCount > 0" class="iu-preview">
+          <div class="iu-preview-row">
+            <span>📦 层数</span><b>{{ preview.layerCount }}</b>
+            <span class="iu-chip" :class="preview.needsCompress ? 'chip-warn' : 'chip-ok'">
+              {{ preview.needsCompress ? '需压缩' : '已压缩可直传' }}
+            </span>
+            <span v-if="preview.format !== 'unknown'" class="iu-chip chip-info">{{ preview.format }}</span>
+          </div>
+          <div class="iu-preview-row">
+            <span>⏱ 预估</span><b>{{ estimateText }}</b>
+            <span class="iu-muted">核 {{ compressWorkers }} · 并行 {{ uploadConcurrency }}</span>
+          </div>
+          <div class="iu-preview-note">改核数/并行度会更新预估；上传后显示实际速率与剩余</div>
+        </div>
+        <div v-else-if="preview.probing" class="iu-preview iu-preview-pending">解析文件头部…</div>
+
+        <div class="iu-row3">
+          <div class="iu-field">
+            <label class="iu-label">项目名</label>
+            <input v-model.trim="project" type="text" placeholder="my-project" :disabled="uploading" class="iu-input" />
+          </div>
+          <div class="iu-field">
+            <label class="iu-label">镜像名</label>
+            <input v-model.trim="image" type="text" placeholder="my-image" :disabled="uploading" class="iu-input" />
+          </div>
+          <div class="iu-field iu-field-tag">
+            <label class="iu-label">Tag</label>
+            <input v-model.trim="tag" type="text" placeholder="latest" :disabled="uploading" class="iu-input" />
+          </div>
+        </div>
+
+        <div class="iu-field">
+          <label class="iu-label">鉴权</label>
+          <select v-model="authType" :disabled="uploading" class="iu-input">
+            <option value="none">匿名（不填）</option>
+            <option value="basic">账号密码（Basic）</option>
+            <option value="bearer">Bearer Token</option>
+          </select>
+          <template v-if="authType === 'basic'">
+            <input v-model.trim="username" type="text" placeholder="用户名（如 admin）" :disabled="uploading" class="iu-input iu-sub" />
+            <input v-model="password" type="password" placeholder="密码" :disabled="uploading" class="iu-input" />
+          </template>
+          <template v-if="authType === 'bearer'">
+            <input v-model.trim="token" type="password" placeholder="Bearer token" :disabled="uploading" class="iu-input" />
+          </template>
+        </div>
+
+        <div class="iu-field">
+          <label class="iu-label">性能（压缩核数 / 上传并行度）</label>
+          <div class="iu-row2">
+            <div>
+              <div class="iu-sub-label">压缩核数（多核 gzip）</div>
+              <select v-model.number="compressWorkers" :disabled="uploading" class="iu-input">
+                <option :value="1">1 核</option>
+                <option :value="2">2 核（默认）</option>
+                <option :value="4">4 核</option>
+                <option :value="8">8 核</option>
+              </select>
+            </div>
+            <div>
+              <div class="iu-sub-label">上传并行度（同时传几层）</div>
+              <select v-model.number="uploadConcurrency" :disabled="uploading" class="iu-input">
+                <option :value="1">1</option>
+                <option :value="2">2</option>
+                <option :value="4">4（默认）</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 按钮 + 进度 -->
+      <div class="iu-foot">
+        <button class="iu-btn" :disabled="uploading" @click="handleUpload">
+          {{ uploading ? '上传中…' : '开始上传' }}
+        </button>
+        <button v-if="uploading" class="iu-btn iu-btn-cancel" @click="abortCtrl?.abort()">取消上传</button>
+
+        <div v-if="uploading || progress.phase" class="iu-progress">
+          <div class="iu-progress-top">
+            <span class="iu-phase">{{ phaseText }}</span>
+            <span v-if="progress.totalLayers > 0" class="iu-layers">层 {{ progress.layerIndex }}/{{ progress.totalLayers }}</span>
+            <span class="iu-pct">{{ percent }}%</span>
+          </div>
+          <div class="iu-bar"><div class="iu-bar-fill" :style="{ width: percent + '%' }"></div></div>
+          <div class="iu-progress-info">
+            <div>已传 {{ formatBytes(progress.layerBytes) }} / 共 {{ progress.totalLayers }} 层</div>
+            <div v-if="speedText">速率 {{ speedText }} · {{ etaText }}</div>
+          </div>
+          <!-- docker push 式: 每层一行独立进度条 (digest 前缀 + 进度条 + 百分比/速率) -->
+          <div v-if="progress.layerStates && progress.layerStates.length" class="iu-layerlist">
+            <div v-for="(ls, i) in progress.layerStates" :key="i" class="iu-layer-row" :class="ls && ('ls-' + ls.status)">
+              <span class="iu-layer-idx">{{ i + 1 }}</span>
+              <span class="iu-layer-digest" :title="ls && ls.digest ? ls.digest : ''">
+                <template v-if="ls && ls.digest">{{ ls.digest.slice(7, 19) }}…</template>
+                <template v-else>layer {{ i + 1 }}</template>
+              </span>
+              <div class="iu-layer-bar"><div class="iu-layer-bar-fill" :style="{ width: layerPct(ls) + '%' }"></div></div>
+              <span class="iu-layer-pct">
+                <template v-if="ls && ls.status === 'done'">✔ 完成</template>
+                <template v-else-if="ls && ls.status === 'skipped'">⊘ 已存在</template>
+                <template v-else-if="ls && ls.status === 'compressing'">⚙ 压缩中…</template>
+                <template v-else-if="ls && ls.status === 'failed'">✕ 失败</template>
+                <template v-else-if="ls && ls.status === 'retrying'">↻ 重试中…</template>
+                <template v-else-if="ls && ls.size">{{ layerPct(ls) }}% ({{ formatBytes(ls.bytes||0) }}/{{ formatBytes(ls.size) }})</template>
+                <template v-else>…</template>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="digest" class="iu-result iu-success">
+          <div><b>✅ 上传成功</b></div>
+          <div class="iu-digest">{{ digest }}</div>
+        </div>
+        <div v-if="validationError" class="iu-result iu-warn">⚠️ {{ validationError }}</div>
+        <div v-if="errorMsg" class="iu-result iu-error"><b>❌ 上传失败</b><div>{{ errorMsg }}</div></div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { computed, reactive, ref } from 'vue';
+import { OciClient } from './ociClient';
+
+defineOptions({ name: 'ImageUpload' });
+
+const props = defineProps({
+  // OCI registry 基础地址，默认走 nginx 反代的 /v2/
+  baseUrl: {
+    type: String,
+    default: '/v2',
+  },
+});
+
+// 表单状态
+const fileInput = ref(null);
+const file = ref(null);
+const project = ref('');
+const image = ref('');
+const tag = ref('latest');
+const token = ref('');
+const authType = ref('none'); // none | basic | bearer
+const compressWorkers = ref(2); // 压缩核数 (gzip+sha 并行) 默认 2c
+const uploadConcurrency = ref(4); // 上传并行度 (同时传几层) 默认 4 并行
+const username = ref('');
+const password = ref('');
+
+// 上传状态
+const uploading = ref(false);
+const digest = ref('');
+const errorMsg = ref('');
+let abortCtrl = null; // AbortController (script 作用域, 模板可访问 abortCtrl?.abort())
+const progress = reactive({
+  layerIndex: 0,
+  totalLayers: 0,
+  layerBytes: 0,
+  totalBytes: 0,
+  phase: '',
+  layerStates: [],
+});
+
+// 速率 + ETA 状态（模块级, 不受 reset）
+let startTs = 0; // 上传开始时间
+const speedSamples = []; // {t, pct} 用于算速率
+
+// 整体百分比（已完成层数 + 当前层进度）
+const percent = computed(() => {
+  if (progress.phase === 'manifest') return 100;
+  const total = progress.totalLayers || 0;
+  if (total === 0) {
+    if (progress.totalBytes > 0) return Math.floor((progress.layerBytes / progress.totalBytes) * 100);
+    return 0;
+  }
+  // layerIndex = 当前正在处理的层(1-based)。completed = layerIndex - 1。
+  // 当前层进度 = layerBytes/该层总字节; 但 layerBytes 在 compressing/uploading 时是当前层已传字节,
+  // 完成时为 size。用"已完成层 + 当前层比例"。
+  const completed = progress.phase === 'uploaded' ? progress.layerIndex : (progress.layerIndex - 1);
+  // 当前层内进度: 简化用 0.5 (压/传中) —— 或若 layerBytes 已知且 > 0 则视为接近完成
+  const curFrac = progress.layerBytes > 0 ? 1 : 0.5;
+  const pct = ((completed + curFrac) / total) * 100;
+  return Math.max(0, Math.min(100, Math.floor(pct)));
+});
+
+// 预计剩余时间 (ETA): 基于已耗时 + 当前百分比推算
+const etaText = computed(() => {
+  if (!progress.phase || progress.phase === 'manifest') return '';
+  if (percent.value >= 100) return '完成中...';
+  const elapsed = (Date.now() - startTs) / 1000; // 秒
+  if (percent.value < 1) return '计算中...';
+  const remaining = elapsed * (100 - percent.value) / percent.value;
+  if (!isFinite(remaining) || remaining <= 0) return '';
+  return '预计还需 ' + fmtDuration(remaining);
+});
+
+// 当前速率 (已传总字节 / 已耗时)
+const speedText = computed(() => {
+  if (!progress.phase || startTs === 0) return '';
+  const elapsed = (Date.now() - startTs) / 1000;
+  const sent = progress.totalBytes * percent.value / 100;
+  if (elapsed < 0.3 || sent <= 0) return '';
+  return formatBytes(sent / elapsed) + '/s';
+});
+
+function fmtDuration(sec) {
+  if (sec < 60) return Math.ceil(sec) + ' 秒';
+  if (sec < 3600) return Math.floor(sec / 60) + ' 分 ' + Math.ceil(sec % 60) + ' 秒';
+  return Math.floor(sec / 3600) + ' 时 ' + Math.ceil((sec % 3600) / 60) + ' 分';
+}
+
+// phase 中文映射
+const phaseMap = {
+  config: '上传配置',
+  compressing: '压缩层',
+  uploading: '上传层',
+  manifest: '提交镜像清单',
+};
+
+const phaseText = computed(() => phaseMap[progress.phase] || progress.phase || '准备中');
+
+// 选择文件
+function onFileChange(e) {
+  const selected = e.target.files && e.target.files[0];
+  file.value = selected || null;
+  digest.value = '';
+  errorMsg.value = '';
+  if (selected) probePreview(selected);
+}
+
+// 选文件后轻量解析预览 (层数 / 是否需压缩 / 预估时间)
+const preview = reactive({ layerCount: 0, needsCompress: false, totalBytes: 0, format: '', probing: false });
+let previewClient = null;
+async function probePreview(f) {
+  preview.probing = true;
+  preview.layerCount = 0; preview.needsCompress = false; preview.format = '';
+  try {
+    if (!previewClient || previewClient._previewBase !== props.baseUrl) {
+      previewClient = new OciClient({ baseUrl: props.baseUrl });
+      previewClient._previewBase = props.baseUrl;
+    }
+    const r = await previewClient.probe(f);
+    preview.layerCount = r.layerCount;
+    preview.needsCompress = r.needsCompress;
+    preview.format = r.format;
+    preview.totalBytes = r.totalBytes;
+  } catch (err) {
+    preview.totalBytes = f.size || 0;
+  } finally {
+    preview.probing = false;
+  }
+}
+
+// 预估时间 (秒): 基于总字节 + 压缩核数 + 上传并行度
+// 预估时间 (秒)。默认按 100Mbps 百兆网估算 (可改 BANDWIDTH_MBPS 调)。
+const BANDWIDTH_MBPS = 100; // 默认百兆网; 千兆=1000, 万兆=10000
+const estimateSecs = computed(() => {
+  const bytes = preview.totalBytes || file.value?.size || 0;
+  if (!bytes) return 0;
+  const workers = Math.max(1, compressWorkers.value || 1);
+  const conc = Math.max(1, uploadConcurrency.value || 1);
+  const netRate = (BANDWIDTH_MBPS / 8) * 1024 * 1024; // bytes/s (带宽, 多连接共享不叠加)
+  let secs;
+  if (preview.needsCompress) {
+    // 需压缩: 压缩时间(核数并行) + 上传时间(带宽)。两者部分重叠, 取较大 + 上传尾。
+    const compRate = 1300 * 1024 * 1024 * workers; // gzip ~1.3GB/s/核
+    const compSecs = bytes / compRate;
+    const uploadSecs = bytes / netRate; // 压后体积 < 原始, 按原始估 (保守)
+    secs = Math.max(compSecs, uploadSecs) + Math.min(compSecs, uploadSecs) * 0.2; // 重叠部分
+  } else {
+    // 已压缩: 纯上传, 受带宽限 (百兆网)
+    secs = bytes / netRate;
+  }
+  return secs;
+});
+const estimateText = computed(() => {
+  if (preview.probing) return '解析中...';
+  if (estimateSecs.value <= 0) return '';
+  return fmtDuration(estimateSecs.value) + `（按 ${BANDWIDTH_MBPS}M 百兆网估算）`;
+});
+
+// 字节格式化展示
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  let n = bytes;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i += 1;
+  }
+  return `${n.toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
+}
+// docker push 式每层百分比
+function layerPct(ls) {
+  if (!ls) return 0;
+  if (ls.status === 'done' || ls.status === 'skipped') return 100;
+  if (ls.status === 'failed') return 0;
+  // 进行中/重试: 用全局 percent (当前层进度), 压缩阶段无精确百分比显示 '压缩中'
+  if (ls.status === 'uploading') return percent.value;
+  return 0; // pending
+}
+
+// 重置进度
+function resetProgress() {
+  progress.layerIndex = 0;
+  progress.totalLayers = 0;
+  progress.layerBytes = 0;
+  progress.totalBytes = 0;
+  progress.phase = '';
+}
+
+// 点击上传
+// ===== 输入校验 (健壮性) =====
+const validationError = ref('');
+function validateInputs() {
+  validationError.value = '';
+  const re = /^[a-z0-9]+(?:[._/-][a-z0-9]+)*$/;
+  if (!project.value) { validationError.value = '项目名不能为空'; return false; }
+  if (!re.test(project.value)) { validationError.value = '项目名只能小写字母/数字/_.-/ (小写)'; return false; }
+  if (project.value.length > 255) { validationError.value = '项目名超长 (>255)'; return false; }
+  if (!image.value) { validationError.value = '镜像名不能为空'; return false; }
+  if (!re.test(image.value)) { validationError.value = '镜像名只能小写字母/数字/_.-/ (小写)'; return false; }
+  if (!tag.value) { validationError.value = 'Tag 不能为空'; return false; }
+  if (!/^[\w][\w.-]{0,127}$/.test(tag.value)) { validationError.value = 'Tag 格式非法 (字母数字._-, 1-128)'; return false; }
+  if (authType.value === 'basic') {
+    if (!username.value) { validationError.value = 'Basic 鉴权需填用户名'; return false; }
+    if (!password.value) { validationError.value = 'Basic 鉴权需填密码'; return false; }
+  }
+  if (authType.value === 'bearer') {
+    if (!token.value) { validationError.value = 'Bearer 鉴权需填 token'; return false; }
+  }
+  return true;
+}
+
+async function handleUpload() {
+  errorMsg.value = '';
+  digest.value = '';
+  validationError.value = '';
+
+  if (!file.value) {
+    errorMsg.value = '请选择一个 .tar 镜像文件';
+    return;
+  }
+  if (!validateInputs()) return; // 校验失败, validationError 已显示
+
+  // 报错/取消控制: 网络中断、关页面、点取消时 abort 全部 fetch
+  abortCtrl = new AbortController();
+  const onBeforeUnload = (e) => {
+    abortCtrl.abort(); // 优雅中止全部网络请求
+    e.preventDefault();
+    e.returnValue = ''; // 浏览器会显示“离开此页会取消上传”的原生确认框
+  };
+  window.addEventListener('beforeunload', onBeforeUnload);
+  const cleanup = () => window.removeEventListener('beforeunload', onBeforeUnload);
+
+  uploading.value = true;
+  resetProgress();
+  startTs = Date.now();
+
+  try {
+    // Build auth config from UI mode.
+    let auth;
+    if (authType.value === 'basic' && username.value) {
+      auth = { type: 'basic', user: username.value, pass: password.value };
+    } else if (authType.value === 'bearer' && token.value) {
+      auth = { type: 'bearer', token: token.value };
+    }
+    const client = new OciClient({
+      baseUrl: props.baseUrl,
+      auth,
+      token: authType.value === 'bearer' ? (token.value || undefined) : undefined,
+      compressWorkers: compressWorkers.value || 1,
+      uploadConcurrency: uploadConcurrency.value || 1,
+      abortSignal: abortCtrl.signal,
+    });
+
+    const result = await client.uploadImage(
+      file.value,
+      { project: project.value, image: image.value, tag: tag.value },
+      (p) => {
+        progress.layerIndex = p.layerIndex ?? 0;
+        progress.totalLayers = p.totalLayers ?? 0;
+        progress.layerBytes = p.layerBytes ?? 0;
+        progress.totalBytes = p.totalBytes ?? 0;
+        progress.phase = p.phase || '';
+        if (p.layerStates) progress.layerStates = p.layerStates.slice();
+      },
+    );
+
+    digest.value = typeof result === 'string' ? result : (result?.digest || JSON.stringify(result));
+    progress.phase = 'manifest';
+    progress.layerBytes = progress.totalBytes;
+  } catch (err) {
+    // 优雅中止：用户取消/关页面/网络中断 -> AbortError，提示友好而不是抛原始错误
+    if (err?.name === 'AbortError' || (err?.message && err.message.includes('aborted'))) {
+      errorMsg.value = '上传已中断（已传层会被 registry 去重，下次可继续）';
+    } else {
+      errorMsg.value = err?.message || String(err);
+    }
+  } finally {
+    cleanup(); // 移除 beforeunload 监听
+    uploading.value = false;
+  }
+}
+</script>
+
+<style scoped>
+/* ===== 整体卡片 ===== */
+.iu { max-width: 600px; margin: 0 auto; padding: 8px; }
+.iu-card {
+  background: #fff; border: 1px solid #e5e8ee; border-radius: 12px;
+  box-shadow: 0 2px 12px rgba(0,0,0,0.04); overflow: hidden;
+  font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", Arial, sans-serif;
+}
+/* 头部 */
+.iu-head {
+  padding: 16px 20px; border-bottom: 1px solid #eef1f5;
+  background: linear-gradient(180deg,#fafbfc,#fff);
+}
+.iu-title { display: flex; align-items: center; gap: 12px; }
+.iu-title-ic { font-size: 28px; }
+.iu-title-txt { font-size: 18px; font-weight: 700; color: #1f2933; }
+.iu-title-sub { font-size: 12px; color: #8b95a5; margin-top: 2px; }
+/* 主体 */
+.iu-body { padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; }
+.iu-field { display: flex; flex-direction: column; gap: 6px; }
+.iu-label { font-size: 13px; font-weight: 600; color: #425062; }
+.iu-sub-label { font-size: 12px; color: #8b95a5; margin-bottom: 4px; }
+.iu-input {
+  width: 100%; box-sizing: border-box; padding: 8px 10px;
+  border: 1px solid #d8dee8; border-radius: 8px; font-size: 14px;
+  background: #fff; color: #1f2933; transition: border-color .15s, box-shadow .15s;
+}
+.iu-input:focus { outline: none; border-color: #2d7ff9; box-shadow: 0 0 0 3px rgba(45,127,249,0.12); }
+.iu-input:disabled { background: #f5f6f8; color: #8b95a5; }
+.iu-sub { margin-bottom: 6px; }
+/* 文件选择 (方形上传区) */
+.iu-file-box {
+  aspect-ratio: 1 / 1;            /* 正方形 */
+  max-height: 220px;             /* 不超出卡片太多 */
+  border: 2px dashed #c3cbd6; border-radius: 12px;
+  background: #fafbfc; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 8px;
+  cursor: pointer; transition: border-color .15s, background .15s, transform .1s;
+  text-align: center; padding: 16px; box-sizing: border-box;
+}
+.iu-file-box:hover { border-color: #2d7ff9; background: #f5f9ff; }
+.iu-file-box.has-file { border-style: solid; border-color: #35734f; background: #f4fbf6; }
+.iu-file-box:active { transform: scale(0.99); }
+.iu-file-ic { font-size: 40px; line-height: 1; }
+.iu-file-name { font-size: 14px; font-weight: 600; color: #1f2933; word-break: break-all; max-width: 90%; }
+.iu-file-size { font-size: 12px; color: #8b95a5; }
+/* 预览卡片 */
+.iu-preview {
+  background: #f8fafc; border: 1px solid #e5e8ee; border-radius: 10px;
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+}
+.iu-preview-pending { color: #8b95a5; font-size: 13px; }
+.iu-preview-row { display: flex; align-items: center; gap: 8px; font-size: 13px; flex-wrap: wrap; }
+.iu-preview-row b { color: #1f2933; }
+.iu-preview-note { font-size: 12px; color: #8b95a5; }
+.iu-chip {
+  font-size: 11px; padding: 2px 8px; border-radius: 10px; font-weight: 600;
+}
+.chip-warn { background: #fff3e0; color: #b57515; }
+.chip-ok { background: #e6f7ec; color: #35734f; }
+.chip-info { background: #e8f0fe; color: #2a6dd1; }
+/* 行布局 */
+.iu-row3 { display: flex; gap: 10px; }
+.iu-row3 > .iu-field { flex: 1; }
+.iu-field-tag { flex: 0 0 110px; }
+.iu-row2 { display: flex; gap: 10px; }
+.iu-row2 > div { flex: 1; }
+.iu-muted { font-size: 12px; color: #8b95a5; }
+/* 底部 */
+.iu-foot { padding: 16px 20px 20px; border-top: 1px solid #eef1f5; background: #fafbfc; }
+.iu-btn {
+  width: 100%; padding: 11px; background: #2d7ff9; color: #fff;
+  border: none; border-radius: 8px; font-size: 15px; font-weight: 600;
+  cursor: pointer; transition: background .15s;
+}
+.iu-btn:hover:not(:disabled) { background: #1e6fe0; }
+.iu-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.iu-btn-cancel {
+  width: 100%; margin-top: 8px; padding: 11px; background: #ef4444; color: #fff;
+  border: none; border-radius: 8px; font-size: 15px; font-weight: 600;
+  cursor: pointer; transition: background .15s;
+}
+.iu-btn-cancel:hover { background: #dc2626; }
+/* 进度 */
+.iu-progress { margin-top: 14px; }
+.iu-progress-top { display: flex; align-items: center; gap: 10px; font-size: 13px; margin-bottom: 6px; }
+.iu-phase { font-weight: 600; color: #425062; }
+.iu-layers { color: #8b95a5; }
+.iu-pct { margin-left: auto; font-weight: 700; color: #2d7ff9; font-size: 15px; }
+.iu-bar { width: 100%; height: 12px; background: #eef1f5; border-radius: 6px; overflow: hidden; }
+.iu-bar-fill { height: 100%; background: linear-gradient(90deg,#2d7ff9,#4a90e2); transition: width .2s ease; border-radius: 6px; }
+.iu-progress-info { margin-top: 6px; font-size: 12px; color: #6b7280; line-height: 1.7; }
+/* 结果 */
+.iu-result { margin-top: 12px; padding: 12px 14px; border-radius: 10px; font-size: 14px; line-height: 1.6; word-break: break-all; }
+.iu-success { background: #e6f7ec; border: 1px solid #b7e1b7; color: #2f6b46; }
+.iu-warn { background: #fff8e6; border: 1px solid #f2dd9b; color: #8a6d1a; }
+.iu-error { background: #fdecec; border: 1px solid #f2caca; color: #c53030; }
+.iu-digest { font-family: "SF Mono", Consolas, monospace; font-size: 12px; margin-top: 4px; color: #425062; }
+/* docker push 式: 每层一行独立进度条 */
+.iu-layerlist { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; max-height: 240px; overflow-y: auto; }
+.iu-layer-row {
+  display: grid; grid-template-columns: 24px 120px 1fr 130px;
+  align-items: center; gap: 8px; font-size: 12px;
+}
+.iu-layer-idx { font-weight: 700; color: #8b95a5; text-align: right; }
+.iu-layer-digest { font-family: "SF Mono",Consolas,monospace; color: #425062; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.iu-layer-bar { height: 8px; background: #eef1f5; border-radius: 4px; overflow: hidden; }
+.iu-layer-bar-fill { height: 100%; background: linear-gradient(90deg,#2d7ff9,#4a90e2); transition: width .15s ease; border-radius: 4px; }
+.iu-layer-row.ls-done .iu-layer-bar-fill { background: #35734f; }
+.iu-layer-row.ls-failed .iu-layer-bar-fill { background: #c53030; }
+.iu-layer-row.ls-retrying .iu-layer-bar-fill { background: #b57515; }
+.iu-layer-pct { color: #6b7280; font-size: 11px; text-align: right; }
+.iu-layer-row.ls-done .iu-layer-pct { color: #35734f; font-weight: 600; }
+.iu-layer-row.ls-failed .iu-layer-pct { color: #c53030; }
+.iu-layer-row.ls-retrying .iu-layer-pct { color: #b57515; }
+</style>

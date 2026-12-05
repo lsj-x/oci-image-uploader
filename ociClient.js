@@ -1,0 +1,845 @@
+/**
+ * ociClient.js — 纯前端浏览器直传 docker-archive tar 到 OCI registry(zot)。
+ * 经 nginx 反代访问 zot 的 /v2/ 地址。分块上传、内存恒定、HEAD 跳过已传层、digest 校验。
+ * 用法:
+ *   const c = new OciClient({ baseUrl: 'https://host/v2', token: 'xxx' });
+ *   await c.uploadImage(file, { project: 'proj', image: 'img', tag: 'v1' }, onProgress);
+ */
+
+export class OciClient {
+  /**
+   * @param {string} baseUrl - registry base, e.g. http://host:8080/v2
+   * @param {string} [token] - bearer token (legacy; use `auth` for new code)
+   * @param {{type?:'basic'|'bearer', user?:string, pass?:string, token?:string}} [auth] - auth config
+   */
+  constructor({ baseUrl, token = '', auth = {}, chunkSize = 4 * 1024 * 1024, maxRetries = 3, parallelism = 1, compressWorkers, uploadConcurrency, abortSignal = null } = {}) {
+    if (!baseUrl) throw new Error('baseUrl is required');
+    this.baseUrl = baseUrl.replace(/\/+$/, '');
+    // Normalize auth: prefer `auth` object, fall back to legacy `token` (bearer).
+    const a = auth && auth.type ? auth : (token ? { type: 'bearer', token } : {});
+    if (a.type === 'basic' && (a.user || a.pass)) {
+      // Basic: Authorization: Basic base64(user:pass) - Buffer(node) or btoa(browser).
+      const raw = a.user + ':' + (a.pass || '');
+      const b64 = (typeof Buffer !== 'undefined') ? Buffer.from(raw).toString('base64') : btoa(raw);
+      this._basic = raw;
+      this._authHeader = 'Basic ' + b64;
+    } else if (a.type === 'bearer' && a.token) {
+      // Bearer: Authorization: Bearer <token>
+      this._authHeader = 'Bearer ' + a.token;
+    } else {
+      this._authHeader = null; // anonymous
+    }
+    this.token = a.token || token; // keep legacy field for back-compat
+    this.chunkSize = chunkSize;
+    this.maxRetries = maxRetries;
+    this.parallelism = Math.max(1, parallelism | 0); // legacy single knob (used as default for both)
+    // Two independent knobs:
+    //   compressWorkers = how many CPU cores run gzip+sha256 in parallel (Web Workers)
+    //   uploadConcurrency = how many layer uploads (fetch) run in parallel (network/内存)
+    // If unspecified, both fall back to parallelism.
+    this.compressWorkers = Math.max(1, (compressWorkers | 0) || this.parallelism);
+    this.uploadConcurrency = Math.max(1, (uploadConcurrency | 0) || this.parallelism);
+    this._blobCache = new Map();
+    this._workers = null;       // lazy worker pool (multi-core compression)
+    this._workerQueue = [];      // pending jobs when all workers busy
+    this._workerCount = 0;
+    // Abort controller for graceful abort (network interrupt / close page / abort button)
+    this.abortSignal = abortSignal;
+  }
+
+  /**
+   * Lightweight probe: read only the file HEAD (a few MB) to report
+   * { layerCount, format, needsCompress, totalBytes } without streaming the whole file.
+   * For outer-gzipped tars, decompress only the first ~2 MB (enough to find manifest.json/index.json
+   * and layer entries) instead of the whole stream.
+   * Used for a "preview before upload" (layer count + estimate time) on file selection.
+   */
+  async probe(file) {
+    const totalBytes = file.size || 0;
+    const head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+    const isGzip = head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b;
+    // Scan up to 25% of the file (cap 200 MB) so we find tar entry headers across
+    // multi-layer files; small files scan more, big files cap at 200 MB.
+    const scanSize = Math.min(200 * 1024 * 1024, Math.max(3 * 1024 * 1024, totalBytes * 0.25));
+    let scanBytes;
+    if (isGzip) {
+      // Outer-gzipped: decompress at most ~50 MB of the stream (enough entry headers; avoids
+      // decompressing a multi-GB gzip stream for a preview).
+      const gzTarget = Math.min(scanSize, 50 * 1024 * 1024);
+      scanBytes = await this._decompressHead(file, gzTarget);
+    } else {
+      scanBytes = new Uint8Array(await file.slice(0, scanSize).arrayBuffer());
+    }
+    // Scan tar headers in scanBytes to count layers + detect format.
+    const decoder = new TextDecoder('utf-8');
+    const entries = [];
+    let off = 0;
+    while (off + 512 <= scanBytes.length) {
+      const h = scanBytes.subarray(off, off + 512);
+      if (this._isZeroBlock(h)) { off += 512; continue; }
+      const name = this._parseTarString(decoder, h, 0, 100);
+      const prefix = this._parseTarString(decoder, h, 345, 155);
+      const fullName = (prefix ? prefix + '/' : '') + name;
+      const sizeStr = this._parseTarString(decoder, h, 124, 12);
+      const fileSize = this._parseTarSize(sizeStr);
+      const typeFlag = String.fromCharCode(h[156] || 48);
+      if (fullName && typeFlag !== '5') entries.push({ name: fullName.replace(/^\.\//, ''), offset: off + 512, size: fileSize });
+      off += 512 + Math.ceil(fileSize / 512) * 512;
+    }
+    // Format detection from entry names. ctr-export OCI tar puts blobs/ first and
+    // oci-layout/index.json near the tail, so in a head scan we may only see blobs/.
+    // Distinguish: manifest.json in head => docker-archive; blobs/sha256/ without
+    // manifest.json => OCI layout (ctr/nerdctl export).
+    const names = entries.map(e => e.name);
+    const hasManifestJson = names.includes('manifest.json');
+    const hasBlobs = names.some(n => n.startsWith('blobs/'));
+    const isOci = (names.includes('oci-layout') && names.includes('index.json')) || (hasBlobs && !hasManifestJson);
+    const isDockerArchive = hasManifestJson && !isOci;
+    // OCI layerCount: count blobs/sha256 entries (includes config+manifest, slightly high; good enough for preview).
+    const layerCount = names.filter(n => n.startsWith('blobs/')).length;
+    const needsCompress = isDockerArchive; // docker layers are raw tar -> need gzip; OCI layers already gzipped
+    const format = isOci ? 'oci' : (isDockerArchive ? 'docker-archive' : 'unknown');
+    // docker-archive: precise layer count from manifest.json Layers array.
+    // OCI: use blobs count as an estimate (config+manifest+layers).
+    return { layerCount: isDockerArchive ? this._countDockerLayers(entries, scanBytes) : layerCount, totalBytes, needsCompress, format, isGzip };
+  }
+
+  _countDockerLayers(entries, scanBytes) {
+    // docker-archive manifest.json content: [{ "Config":..., "Layers":["l1","l2"] }] (or lowercase "layers").
+    // Search manifest.json bytes in scanBytes, read its JSON, count the Layers array.
+    const enc = new TextEncoder();
+    const needle = enc.encode('manifest.json');
+    let idx = -1;
+    for (let i = 0; i + needle.length <= scanBytes.length; i++) {
+      let ok = true;
+      for (let j = 0; j < needle.length; j++) { if (scanBytes[i + j] !== needle[j]) { ok = false; break; } }
+      if (ok) { idx = i; break; }
+    }
+    const fallback = entries.filter(e => e.size > 1024 && !e.name.includes('.json')).length;
+    if (idx < 0) return fallback;
+    // idx points into a 512B tar header; content starts at the next 512B boundary.
+    const headerStart = Math.floor(idx / 512) * 512;
+    const h = scanBytes.subarray(headerStart, headerStart + 512);
+    const fileSize = parseInt(new TextDecoder().decode(h.subarray(124, 136)).trim(), 8) || 0;
+    const content = scanBytes.subarray(headerStart + 512, headerStart + 512 + Math.min(fileSize, 65536));
+    try {
+      const json = JSON.parse(new TextDecoder().decode(content));
+      const arr = Array.isArray(json) ? json : [json];
+      const first = arr[0] || {};
+      const layers = first.Layers || first.layers;
+      return Array.isArray(layers) ? layers.length : arr.length;
+    } catch { return fallback; }
+  }
+
+  /** Decompress only the first `targetBytes` of an outer-gzipped file (streaming, low memory). */
+  async _decompressHead(file, targetBytes) {
+    if (typeof DecompressionStream === 'undefined') {
+      return new Uint8Array(await file.slice(0, targetBytes).arrayBuffer());
+    }
+    const out = [];
+    let total = 0;
+    const reader = file.slice(0, targetBytes * 4).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+    while (total < targetBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      out.push(value);
+      total += value.byteLength;
+      if (total > targetBytes) {
+        // keep first targetBytes
+        const acc = new Uint8Array(targetBytes);
+        let o = 0; for (const c of out) { const take = Math.min(c.byteLength, targetBytes - o); acc.set(c.subarray(0, take), o); o += take; if (o >= targetBytes) break; }
+        return acc;
+      }
+    }
+    const acc = new Uint8Array(total);
+    let o = 0; for (const c of out) { acc.set(c, o); o += c.byteLength; }
+    return acc;
+  }
+
+  /**
+   * Upload a docker-archive tar directly from the browser to an OCI registry.
+   * @param {File|Blob} file - docker-archive tar (output of `docker save`)
+   * @param {{project: string, image: string, tag?: string}} ref
+   * @param {(p: {layerIndex:number,totalLayers:number,layerBytes:number,totalBytes:number,phase:string})=>void} [onProgress]
+   * @returns {Promise<{digest: string, tag: string, configDigest: string, layers: {digest:string,size:number}[]}>}
+   */
+  async uploadImage(file, { project, image, tag = 'latest' }, onProgress = () => {}) {
+    // 0) Transparently unwrap an outer gzip layer (e.g. `docker save | gzip`).
+    const src = await this._unwrapGzip(file);
+    const name = this._repoName(project, image);
+    const totalBytes = file.size || 0;
+
+    // 1) Index the (now plain) tar so we can locate entries by name.
+    const index = await this._indexTar(src);
+
+    // 2) Auto-detect format: docker-archive (manifest.json) vs OCI layout (index.json + oci-layout).
+    const kind = await this._detectFormat(src, index);
+    let configName, layerNames, resolvedTag;
+    if (kind === 'docker') {
+      const manifestEntry = index.get('manifest.json');
+      if (!manifestEntry) throw new Error('Invalid docker-archive: manifest.json not found');
+      const manifestList = JSON.parse(await this._readEntryText(src, manifestEntry));
+      const dockerManifest = Array.isArray(manifestList)
+        ? (manifestList.find((m) => m && (m.Config || m.Layers)) || manifestList[0])
+        : manifestList;
+      if (!dockerManifest || !dockerManifest.Config || !Array.isArray(dockerManifest.Layers)) {
+        throw new Error('Invalid docker-archive: missing Config or Layers in manifest.json');
+      }
+      configName = dockerManifest.Config;
+      layerNames = dockerManifest.Layers;
+      resolvedTag = tag ||
+        (Array.isArray(dockerManifest.RepoTags) && dockerManifest.RepoTags[0]
+          ? String(dockerManifest.RepoTags[0]).split(':').pop() : 'latest');
+    } else { // OCI layout: index.json -> manifest -> config + layers (blobs referenced by digest)
+      this._normalizeOciKeys(index); // make blobs/sha256/<hex> lookups work by digest
+      const idxEntry = index.get('index.json');
+      if (!idxEntry) throw new Error('Invalid OCI layout: index.json not found');
+      const idx = JSON.parse(await this._readEntryText(src, idxEntry));
+      const chosen = (idx.manifests || [])[0];
+      if (!chosen) throw new Error('Invalid OCI layout: no manifest in index.json');
+      // manifest blob: look up by digest (sha256:<hex>) which _normalizeOciKeys mapped to blobs/sha256/<hex>.
+      let mEntry = chosen.digest ? index.get(chosen.digest) : null;
+      if (!mEntry) mEntry = index.get('manifest.json');
+      if (!mEntry) throw new Error(`Invalid OCI layout: manifest blob ${chosen.digest} not found`);
+      let ociManifest = JSON.parse(await this._readEntryText(src, mEntry));
+      // If this is a manifest LIST (multi-arch), pick the first real image manifest.
+      if (Array.isArray(ociManifest.manifests) && !ociManifest.config) {
+        const sub = (ociManifest.manifests || [])[0];
+        if (!sub) throw new Error('Invalid OCI manifest list: empty');
+        const subEntry = index.get(sub.digest);
+        if (!subEntry) throw new Error(`Invalid OCI manifest list: sub-manifest ${sub.digest} not found`);
+        ociManifest = JSON.parse(await this._readEntryText(src, subEntry));
+      }
+      if (!ociManifest.config || !Array.isArray(ociManifest.layers)) {
+        throw new Error('Invalid OCI layout: missing config or layers in manifest');
+      }
+      configName = ociManifest.config.digest; // sha256:<hex>; entry key is the hex
+      layerNames = ociManifest.layers.map((l) => l.digest);
+      resolvedTag = tag ||
+        (chosen.annotations && chosen.annotations['org.opencontainers.image.ref.name']) || 'latest';
+      // OCI tar stores blobs under their digest-hex path; normalize keys to hex.
+      this._normalizeOciKeys(index);
+    }
+
+    // 3) Read config blob, compute digest, upload if missing.
+    const configEntry = index.get(configName) || index.get(this._hexOf(configName));
+    if (!configEntry) throw new Error(`Invalid archive: config blob ${configName} not found`);
+    const configBytes = await this._readEntryBytes(src, configEntry);
+    const configDigest = `sha256:${await this._sha256Hex(configBytes)}`;
+    onProgress({ layerIndex: 0, totalLayers: layerNames.length, layerBytes: 0, totalBytes, phase: 'config' });
+    await this._ensureBlob(name, configDigest, configBytes);
+
+    // 4) Ensure each layer blob with a bounded-concurrency pool (N layers in parallel).
+    //    - docker layers: stream-gzip raw layer (skip if already compressed)
+    //    - OCI layers: upload the already-compressed blob as-is
+    //    Concurrency overlaps network I/O; layers are independent so order is preserved by index.
+    const layers = new Array(layerNames.length);
+    const layerStates = new Array(layerNames.length).fill(null); // #4: 各层状态 (done/skipped/failed/pending)
+    const P = this.uploadConcurrency;
+    let next = 0;
+    async function worker() {
+      while (true) {
+        const idx = next++;
+        if (idx >= layerNames.length) return;
+        const layerName = layerNames[idx];
+        layerStates[idx] = { digest: '', status: 'pending', bytes: 0, size: 0 };
+        // 包装 onProgress: 每层 bytes 更新进 layerStates[idx] (docker push 式每层独立进度)
+        const layerProgress = (p) => {
+          if (p && p.layerBytes != null) { layerStates[idx].bytes = p.layerBytes; layerStates[idx].status = (p.phase === 'compressing') ? 'compressing' : 'uploading'; }
+          if (p && p.phase === 'uploaded') { layerStates[idx].status = 'done'; layerStates[idx].bytes = layerStates[idx].size; }
+          if (p && p.phase === 'retrying') layerStates[idx].status = 'retrying';
+          onProgress({ layerIndex: idx + 1, totalLayers: layerNames.length, layerBytes: p?.layerBytes ?? 0, totalBytes, phase: p?.phase, layerStates });
+        };
+        onProgress({ layerIndex: idx + 1, totalLayers: layerNames.length, layerBytes: 0, totalBytes, phase: 'uploading', layerStates });
+        // 重试 3 次 (指数退避), 单层失败不断整个上传 (断点续传: 成功层缓存 digest, 重传跳过)
+        let attempt = 0;
+        while (true) {
+          try {
+            layers[idx] = await this._ensureLayerBlob(name, kind, layerName, src, index, layerProgress, idx, layerNames.length);
+            layerStates[idx] = { digest: layers[idx].digest, status: 'done', bytes: layers[idx].size, size: layers[idx].size };
+            onProgress({ layerIndex: idx + 1, totalLayers: layerNames.length, layerBytes: layers[idx].size, totalBytes, phase: 'uploaded', layerStates });
+            break;
+          } catch (err) {
+            attempt++;
+            if (attempt >= 3) {
+              layerStates[idx] = { ...layerStates[idx], status: 'failed', error: err?.message || String(err) };
+              onProgress({ layerIndex: idx + 1, totalLayers: layerNames.length, layerBytes: layerStates[idx].bytes || 0, totalBytes, phase: 'failed', layerStates });
+              throw err;
+            }
+            const delay = 1000 * Math.pow(2, attempt - 1); // 1s, 2s
+            layerStates[idx] = { ...layerStates[idx], status: 'retrying' };
+            onProgress({ layerIndex: idx + 1, totalLayers: layerNames.length, layerBytes: layerStates[idx].bytes || 0, totalBytes, phase: 'retrying', retry: attempt, layerStates });
+            await new Promise(r => setTimeout(r, delay));
+          }
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(P, layerNames.length) }, () => worker.call(this)));
+
+    // 5) Build and push the image manifest + tag (media type follows source format).
+    const isOci = kind === 'oci';
+    const manifest = {
+      schemaVersion: 2,
+      mediaType: isOci ? 'application/vnd.oci.image.manifest.v1+json' : 'application/vnd.docker.distribution.manifest.v2+json',
+      config: {
+        mediaType: isOci ? 'application/vnd.oci.image.config.v1+json' : 'application/vnd.docker.container.image.v1+json',
+        digest: configDigest,
+        size: configBytes.byteLength,
+      },
+      layers,
+    };
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+    const manifestDigest = `sha256:${await this._sha256Hex(manifestBytes)}`;
+    onProgress({ layerIndex: layerNames.length, totalLayers: layerNames.length, layerBytes: 0, totalBytes, phase: 'manifest', done: true });
+    await this._putManifest(name, resolvedTag, manifestBytes);
+
+    return { manifestDigest, tag: resolvedTag };
+  }
+
+  /** If the file is itself gzip-wrapped (e.g. `docker save | gzip`), decompress the outer layer
+   *  to a plain tar first. Returns the Blob to index. Handles both plain tar and tar.gz. */
+  async _unwrapGzip(file) {
+    const head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+    if (!(head[0] === 0x1f && head[1] === 0x8b)) return file;
+    const out = await new Response(file.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+    return new Blob([out], { type: 'application/x-tar' });
+  }
+
+  /** Detect archive type: 'docker' (docker-archive) or 'oci' (OCI layout).
+   *  OCI tars (nerdctl/ctr/zot export) carry blobs/ + oci-layout; docker-archive has manifest.json + layer files. */
+  async _detectFormat(_file, index) {
+    // OCI: has oci-layout, or blobs/ dir, or index.json without a docker manifest.json+Repository
+    const hasOciLayout = index.get('oci-layout');
+    const hasIndex = index.get('index.json');
+    const hasDockerManifest = index.get('manifest.json');
+    if (hasOciLayout || (hasIndex && !hasDockerManifest)) return 'oci';
+    if (hasDockerManifest) return 'docker';
+    if (hasIndex) return 'oci';
+    throw new Error('Unrecognized archive: need manifest.json (docker) or index.json+oci-layout (OCI)');
+  }
+
+  /** OCI tar stores blobs under `blobs/sha256/<hex>` (or bare `<hex>`). Map each digest
+   *  (sha256:<hex>) to the actual entry key so lookups by digest work. */
+  _normalizeOciKeys(index) {
+    for (const key of Array.from(index.keys())) {
+      let hex = null;
+      if (key.startsWith('blobs/sha256/')) hex = key.slice('blobs/sha256/'.length);
+      else if (/^[0-9a-f]{64}$/.test(key)) hex = key; // bare digest-hex path
+      if (hex) {
+        const digest = `sha256:${hex}`;
+        if (!index.has(digest)) index.set(digest, index.get(key));
+      }
+    }
+  }
+  _hexOf(d) { return String(d).slice(String(d).indexOf(':') + 1); }
+
+  /** Ensure one layer blob. docker: stream-gzip raw layer. OCI: upload the already-compressed blob as-is. */
+  async _ensureLayerBlob(name, kind, layerName, file, index, onProgress, i, total) {
+    const entry = index.get(layerName) || index.get(this._hexOf(layerName));
+    if (!entry) {
+      throw new Error(kind === 'oci'
+        ? `Invalid OCI layout: layer blob ${layerName} not found`
+        : `Invalid docker-archive: layer ${layerName} not found`);
+    }
+    if (kind === 'oci') {
+      const bytes = await this._readEntryBytes(file, entry);
+      const digest = `sha256:${await this._sha256Hex(bytes)}`;
+      if (onProgress) onProgress({ phase: 'uploading', layerIndex: i + 1, totalLayers: total, digest });
+      await this._ensureBlob(name, digest, bytes);
+      return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest, size: bytes.byteLength };
+    }
+    const layerDigest = await this._digestAndGzipForUpload(name, layerName, file, entry, onProgress, i, total);
+    return layerDigest;
+  }
+
+  /** docker path: stream-gzip a raw layer, ensure its blob, return the layer descriptor. */
+  /** docker path: ensure a layer blob. If the layer entry is ALREADY gzip-compressed
+   *  (file starts with 1f 8b), upload it as-is (skip re-gzip, save CPU); otherwise
+   *  stream-gzip the raw layer. Returns the layer descriptor. */
+  async _digestAndGzipForUpload(name, layerName, file, entry, onProgress, i, total) {
+    const totalBytes = file.size || 0;
+    // Probe the layer entry's first 2 bytes: gzip magic (0x1f 0x8b) means already compressed.
+    const head = new Uint8Array(await file.slice(entry.offset, entry.offset + 2).arrayBuffer());
+    const alreadyGzip = head[0] === 0x1f && head[1] === 0x8b;
+    if (alreadyGzip) {
+      // Already compressed -> upload bytes as-is, digest = sha256 of the (gzipped) bytes.
+      const bytes = await this._readEntryBytes(file, entry);
+      const digest = `sha256:${await this._sha256Hex(bytes)}`;
+      onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: 0, totalBytes, phase: 'uploading', skippedGzip: true });
+      await this._ensureBlobChunked(
+        name, digest, bytes, bytes.byteLength,
+        'application/vnd.oci.image.layer.v1.tar+gzip',
+        (sent) => onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: sent, totalBytes, phase: 'uploading' }),
+      );
+      return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest, size: bytes.byteLength };
+    }
+    // Raw layer -> stream-gzip + digest + chunked upload.
+    const { blob, digest, size } = await this._gzipAndDigest(file, entry, (bytesDone) => {
+      onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: bytesDone, totalBytes, phase: 'compressing' });
+    });
+    const layerDigest = digest.startsWith('sha256:') ? digest : `sha256:${digest}`;
+    await this._ensureBlobChunked(
+      name, layerDigest, blob, size,
+      'application/vnd.oci.image.layer.v1.tar+gzip',
+      (sent) => onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: sent, totalBytes, phase: 'uploading' }),
+    );
+    return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest: layerDigest, size };
+  }
+
+  // ---------- registry helpers ----------
+
+  _repoName(projectOrObj, image) {
+    // 兼容 _repoName({project,image}) 和 _repoName(project, image) 两种调用
+    const proj = typeof projectOrObj === 'object' ? projectOrObj?.project : projectOrObj;
+    const img = typeof projectOrObj === 'object' ? projectOrObj?.image : image;
+    const p = String(proj || '').replace(/^\/+|\/+$/g, '');
+    const i = String(img || '').replace(/^\/+|\/+$/g, '');
+    if (!p || !i) throw new Error('project and image are required');
+    return `${p}/${i}`;
+  }
+
+  _headers(extra = {}) {
+    const h = { ...extra };
+    if (this._authHeader) h['Authorization'] = this._authHeader;
+    return h;
+  }
+
+  async _checkBlobExists(name, digest) {
+    // HEAD /v2/<name>/blobs/sha256:<digest> - 200 means already present
+    const ref = digest.startsWith('sha256:') ? digest : `sha256:${digest}`;
+    const url = `${this.baseUrl}/${name}/blobs/${ref}`;
+    const res = await fetch(url, { method: 'HEAD', headers: this._headers(), signal: this.abortSignal });
+    if (res.status === 200) return true;
+    if (res.status === 404) return false;
+    if (res.status === 401 || res.status === 403) throw new Error(`Blob HEAD unauthorized (${res.status})`);
+    return false;
+  }
+
+  async _initiateUpload(name) {
+    // POST /v2/<name>/blobs/uploads/ -> Location header
+    const url = `${this.baseUrl}/${name}/blobs/uploads/`;
+    const res = await fetch(url, { method: 'POST', headers: this._headers(), body: '', signal: this.abortSignal });
+    if (!(res.status === 202 || res.status === 201)) {
+      const t = await res.text().catch(() => '');
+      throw new Error(`Initiate upload failed (${res.status}): ${t}`);
+    }
+    const loc = res.headers.get('Location');
+    if (!loc) throw new Error('Upload initiation missing Location header');
+    return this._resolveLocation(loc);
+  }
+
+  _resolveLocation(loc) {
+    if (!loc) return this.baseUrl;
+    // Absolute URL -> use as-is.
+    if (/^https?:\/\//i.test(loc)) return loc;
+    // Relative Location (e.g. "/v2/<name>/blobs/uploads/uuid").
+    // If baseUrl is absolute, resolve relative to it (works in node fetch + browser).
+    // If baseUrl is relative (e.g. "/v2"), return the absolute path (works in browser via window.location).
+    if (loc.startsWith('/')) {
+      if (/^https?:\/\//i.test(this.baseUrl)) {
+        // absolute baseUrl -> take "scheme://host" prefix, append relative loc
+        const prefix = this.baseUrl.match(/^[a-z]+:\/\/[^/]+/i);
+        return (prefix ? prefix[0] : '') + loc;
+      }
+      return loc; // relative baseUrl (browser) -> absolute path loc
+    }
+    const base = this.baseUrl.replace(/\/+$/, '');
+    return `${base}/${loc}`;
+  }
+
+  async _ensureBlob(name, digest, bytes, contentType) {
+    if (await this._checkBlobExists(name, digest)) return;
+    let location = await this._initiateUpload(name);
+    // 单块 PATCH 传完整 blob 后，PUT 不再带 body（避免重复上传导致 416）
+    location = await this._patchChunk(location, bytes, 0, bytes.byteLength, 0);
+    await this._putUpload(location, digest, null, contentType);
+  }
+
+  async _ensureBlobChunked(name, digest, blob, size, contentType, onSent) {
+    if (await this._checkBlobExists(name, digest)) {
+      if (onSent) onSent(size);
+      return;
+    }
+    let location = await this._initiateUpload(name);
+    let offset = 0;
+    while (offset < size) {
+      const end = Math.min(offset + this.chunkSize, size);
+      const chunk = blob.slice(offset, end); // Blob.slice is lazy, no copy
+      location = await this._patchChunkWithRetry(location, chunk, offset, end, size);
+      offset = end;
+      if (onSent) onSent(offset);
+    }
+    await this._putUpload(location, digest, null, contentType);
+  }
+
+  async _patchChunkWithRetry(location, chunkBlob, start, end, totalSize) {
+    let lastErr;
+    for (let attempt = 1; attempt <= this.maxRetries; attempt++) {
+      try {
+        return await this._patchChunk(location, chunkBlob, start, end, totalSize);
+      } catch (err) {
+        lastErr = err;
+        if (attempt === this.maxRetries) break;
+        await this._sleep(300 * attempt);
+      }
+    }
+    throw new Error(`PATCH chunk ${start}-${end} failed after ${this.maxRetries} retries: ${lastErr?.message || lastErr}`);
+  }
+
+  async _patchChunk(location, body, start, end, _totalSize) {
+    const contentLength = (body instanceof Blob) ? body.size : body.byteLength;
+    const headers = this._headers({
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(contentLength),
+      'Content-Range': `${start}-${end - 1}`,
+    });
+    const res = await fetch(location, { method: 'PATCH', headers, body, signal: this.abortSignal });
+    if (!(res.status === 202 || res.status === 201 || res.status === 204)) {
+      const t = await res.text().catch(() => '');
+      throw new Error(`PATCH failed (${res.status}): ${t}`);
+    }
+    const next = res.headers.get('Location');
+    return next ? this._resolveLocation(next) : location;
+  }
+
+  async _putUpload(location, digest, body, contentType) {
+    const sep = location.includes('?') ? '&' : '?';
+    const ref = digest.startsWith('sha256:') ? digest : `sha256:${digest}`;
+    const url = `${location}${sep}digest=${ref}`;
+    const headers = this._headers({ 'Content-Type': contentType || 'application/octet-stream' });
+    if (body !== null && body !== undefined) {
+      const len = (body instanceof Blob) ? body.size : body.byteLength;
+      headers['Content-Length'] = String(len);
+    }
+    const res = await fetch(url, { method: 'PUT', headers, body: body ?? null, signal: this.abortSignal });
+    if (!(res.status === 201 || res.status === 200 || res.status === 202)) {
+      const t = await res.text().catch(() => '');
+      throw new Error(`PUT blob finalize failed (${res.status}): ${t}`);
+    }
+    const got = res.headers.get('Docker-Content-Digest');
+    if (got && got !== ref) {
+      throw new Error(`Digest mismatch after PUT: expected ${ref}, got ${got}`);
+    }
+    return res;
+  }
+
+  async _putManifest(name, tag, manifestBytes) {
+    const url = `${this.baseUrl}/${name}/manifests/${encodeURIComponent(tag)}`;
+    const res = await fetch(url, {
+      method: 'PUT',
+      headers: this._headers({
+        'Content-Type': 'application/vnd.oci.image.manifest.v1+json',
+        'Content-Length': String(manifestBytes.byteLength),
+      }),
+      body: manifestBytes,
+      signal: this.abortSignal,
+    });
+    if (!(res.status === 201 || res.status === 200)) {
+      const t = await res.text().catch(() => '');
+      throw new Error(`PUT manifest failed (${res.status}): ${t}`);
+    }
+    return res;
+  }
+
+  // ---------- tar parsing (docker-archive) ----------
+
+  async _indexTar(file) {
+    const map = new Map();
+    let offset = 0;
+    const size = file.size;
+    const decoder = new TextDecoder('utf-8');
+    while (offset + 512 <= size) {
+      const headerBuf = await file.slice(offset, offset + 512).arrayBuffer();
+      const header = new Uint8Array(headerBuf);
+      if (this._isZeroBlock(header)) { offset += 512; continue; }
+
+      const name = this._parseTarString(decoder, header, 0, 100);
+      const prefix = this._parseTarString(decoder, header, 345, 155);
+      const fullName = (prefix ? prefix + '/' : '') + name;
+      const sizeStr = this._parseTarString(decoder, header, 124, 12);
+      const fileSize = this._parseTarSize(sizeStr);
+      const typeFlag = String.fromCharCode(header[156] || 48);
+
+      const dataOffset = offset + 512;
+      if (fullName && typeFlag !== '5') {
+        const clean = fullName.replace(/^\.\//, '');
+        if (clean) map.set(clean, { offset: dataOffset, size: fileSize });
+      }
+
+      const padded = Math.ceil(fileSize / 512) * 512;
+      offset = dataOffset + padded;
+      if (fileSize === 0 && !name) break;
+    }
+    return map;
+  }
+
+  _isZeroBlock(buf) {
+    for (let i = 0; i < 512; i++) if (buf[i] !== 0) return false;
+    return true;
+  }
+
+  _parseTarString(decoder, buf, start, len) {
+    let end = start;
+    const max = start + len;
+    while (end < max && buf[end] !== 0) end++;
+    return decoder.decode(buf.subarray(start, end)).trim();
+  }
+
+  _parseTarSize(str) {
+    const s = str.replace(/\0/g, '').trim();
+    if (!s) return 0;
+    if (s.length > 0 && (s.charCodeAt(0) & 0x80)) return 0;
+    const n = parseInt(s, 8);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  async _readEntryText(file, entry) {
+    const buf = await this._readEntryBytes(file, entry);
+    return new TextDecoder('utf-8').decode(buf);
+  }
+
+  async _readEntryBytes(file, entry) {
+    return await file.slice(entry.offset, entry.offset + entry.size).arrayBuffer();
+  }
+
+  // ---------- multi-core compression (Web Worker pool) ----------
+
+  /** Lazy-init a worker pool of size parallelism. Each worker gzips+digests one layer.
+   *  Uses inline worker via URL.createObjectURL (no external file, works offline). */
+  _ensureWorkers() {
+    if (this._workers) return;
+    const code = [
+      "self.onmessage = async function(e){",
+      "  const { id, chunks } = e.data;",
+      "  try {",
+      "    // chunks: 主线程分块读的多块 ArrayBuffer, Worker 内拼接再压缩",
+      "    const total = chunks.reduce((a,c)=>a+c.byteLength,0); const raw=new Uint8Array(total); let o=0;",
+      "    for(const c of chunks){ const u=new Uint8Array(c); raw.set(u,o); o+=u.byteLength; }",
+      "    const cs = new CompressionStream('gzip');",
+      "    const wr = cs.writable.getWriter(); wr.write(raw.buffer); wr.close();",
+      "    const rd = cs.readable.getReader(); const out=[]; let r;",
+      "    while(true){ const {done,value}=await rd.read(); if(done)break; out.push(value); }",
+      "    const ctotal=out.reduce((a,b)=>a+b.byteLength,0); const c=new Uint8Array(ctotal); let o2=0;",
+      "    for(const x of out){ c.set(x,o2); o2+=x.byteLength; }",
+      "    const h=new Uint8Array(await crypto.subtle.digest('SHA-256', c.buffer));",
+      "    let hex=''; for(const b of h) hex+=b.toString(16).padStart(2,'0');",
+      "    self.postMessage({ id, digest:'sha256:'+hex, compressed:c }, [c.buffer]);",
+      "  } catch(err){ self.postMessage({ id, error:String(err && err.message || err) }); }",
+      "};",
+    ].join('\n');
+    const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+    this._workers = Array.from({ length: this.compressWorkers }, () => { const w = new Worker(url); w.busy = false; return w; });
+    this._workerFree = this._workers.length;
+  }
+
+  /** 分块压缩: chunks 是主线程按 64MB 切的 ArrayBuffer[], Worker 拼接压缩。返回 {digest, compressed} 或 null。 */
+  _poolGzipChunks(chunks) {
+    if (typeof Worker === 'undefined' || typeof crypto === 'undefined') return Promise.resolve(null);
+    this._ensureWorkers();
+    const bufs = chunks.map(c => c.buffer);
+    return new Promise((resolve) => {
+      this._workerQueue.push({ chunks: bufs, transfer: bufs, resolve });
+      this._pumpWorkerPool();
+    });
+  }
+
+  /** Run gzip+digest for a raw layer ArrayBuffer in the worker pool (N workers = N cores).
+   *  Returns { digest, compressed } or null (fallback to single-thread). */
+  _poolGzipAndDigest(raw) {
+    if (typeof Worker === 'undefined' || typeof crypto === 'undefined') return Promise.resolve(null);
+    this._ensureWorkers();
+    const buf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength); // detached
+    return new Promise((resolve) => {
+      const job = { chunks: [buf], transfer: [buf], resolve };
+      this._workerQueue.push(job);
+      this._pumpWorkerPool();
+    });
+  }
+
+  _pumpWorkerPool() {
+    for (const w of this._workers) {
+      if (w.busy) continue;
+      const job = this._workerQueue.shift();
+      if (!job) break;
+      w.busy = true;
+      const myResolve = job.resolve;
+      w.onmessage = (e) => {
+        const d = e.data;
+        w.busy = false;
+        w.onmessage = null;
+        myResolve(d && !d.error ? { digest: d.digest, compressed: d.compressed } : null);
+        this._pumpWorkerPool(); // free this worker -> next job
+      };
+      const id = (w._id = (w._id || 0) + 1);
+      w.postMessage({ id, chunks: job.chunks }, job.transfer || []);
+    }
+  }
+
+  // ---------- compression + digest (streaming, memory-safe) ----------
+
+  async _gzipAndDigest(file, entry, onBytes) {
+    // 多核 Worker 路径: 分块读 entry (64MB/块) 逐块喂 Worker, 主线程 raw 峰值降到 64MB
+    // (而非整层), 避免大镜像 (如 10GB 层) 爆主线程内存。
+    if (this.compressWorkers > 1 && typeof Worker !== 'undefined' && typeof crypto !== 'undefined') {
+      const CHUNK = 64 * 1024 * 1024;
+      const chunks = [];
+      for (let off = 0; off < entry.size; off += CHUNK) {
+        const len = Math.min(CHUNK, entry.size - off);
+        const buf = new Uint8Array(await file.slice(entry.offset + off, entry.offset + off + len).arrayBuffer());
+        chunks.push(buf);
+      }
+      const res = await this._poolGzipChunks(chunks);
+      if (res && res.compressed) {
+        const blob = new Blob([res.compressed]);
+        onBytes && onBytes(blob.size);
+        return { blob, digest: res.digest, size: blob.size };
+      }
+    }
+    const source = file.slice(entry.offset, entry.offset + entry.size);
+    const compressedStream = source.stream().pipeThrough(new CompressionStream('gzip'));
+
+    const hasher = new Sha256();
+    const parts = [];
+    let total = 0;
+
+    const reader = compressedStream.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      hasher.update(value);
+      parts.push(value);
+      total += value.byteLength;
+      if (onBytes) onBytes(total);
+    }
+    const digest = hasher.hex();
+    const blob = new Blob(parts, { type: 'application/octet-stream' });
+    return { digest, size: total, blob };
+  }
+
+  // ---------- crypto helpers ----------
+
+  async _sha256Hex(arrayBufferOrUint8) {
+    const buf = arrayBufferOrUint8 instanceof Uint8Array
+      ? arrayBufferOrUint8.buffer.slice(arrayBufferOrUint8.byteOffset, arrayBufferOrUint8.byteOffset + arrayBufferOrUint8.byteLength)
+      : arrayBufferOrUint8;
+    const hash = await crypto.subtle.digest('SHA-256', buf);
+    return this._hex(new Uint8Array(hash));
+  }
+
+  _hex(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
+    return out;
+  }
+
+  _sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+}
+
+// ---------- Minimal incremental SHA-256 (for streaming layer digesting) ----------
+// crypto.subtle.digest is one-shot; for large compressed streams we hash incrementally.
+class Sha256 {
+  constructor() {
+    this.h = new Uint32Array([
+      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]);
+    this.k = Sha256.K;
+    this.buffer = new Uint8Array(64);
+    this.bufLen = 0;
+    this.totalLen = 0;
+  }
+
+  update(data) {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    this.totalLen += bytes.length;
+    let off = 0;
+    if (this.bufLen > 0) {
+      const toCopy = Math.min(64 - this.bufLen, bytes.length);
+      this.buffer.set(bytes.subarray(0, toCopy), this.bufLen);
+      this.bufLen += toCopy;
+      off += toCopy;
+      if (this.bufLen === 64) { this._block(this.buffer); this.bufLen = 0; }
+    }
+    while (off + 64 <= bytes.length) {
+      this._block(bytes.subarray(off, off + 64));
+      off += 64;
+    }
+    if (off < bytes.length) {
+      const rem = bytes.subarray(off);
+      this.buffer.set(rem, 0);
+      this.bufLen = rem.length;
+    }
+  }
+
+  hex() {
+    const totalBitsHi = Math.floor((this.totalLen * 8) / 0x100000000);
+    const totalBitsLo = (this.totalLen * 8) >>> 0;
+    const pad = new Uint8Array(64);
+    pad[0] = 0x80;
+    const rem = this.bufLen;
+    if (rem < 56) {
+      this.update(pad.subarray(0, 56 - rem));
+    } else {
+      this.update(pad.subarray(0, 64 - rem));
+      this.update(new Uint8Array(56));
+    }
+    const lenBuf = new Uint8Array(8);
+    const dv = new DataView(lenBuf.buffer);
+    dv.setUint32(0, totalBitsHi, false);
+    dv.setUint32(4, totalBitsLo, false);
+    this.buffer.set(lenBuf, 56);
+    this._block(this.buffer);
+    this.bufLen = 0;
+
+    let out = '';
+    for (let i = 0; i < 8; i++) out += (this.h[i] >>> 0).toString(16).padStart(8, '0');
+    return out;
+  }
+
+  _block(msg) {
+    const w = Sha256._w;
+    const k = this.k;
+    for (let i = 0; i < 16; i++) {
+      const j = i * 4;
+      w[i] = ((msg[j] << 24) | (msg[j + 1] << 16) | (msg[j + 2] << 8) | (msg[j + 3])) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = this._rotr(w[i - 15], 7) ^ this._rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = this._rotr(w[i - 2], 17) ^ this._rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = this.h[0], b = this.h[1], c = this.h[2], d = this.h[3];
+    let e = this.h[4], f = this.h[5], g = this.h[6], hh = this.h[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = this._rotr(e, 6) ^ this._rotr(e, 11) ^ this._rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (hh + S1 + ch + k[i] + w[i]) >>> 0;
+      const S0 = this._rotr(a, 2) ^ this._rotr(a, 13) ^ this._rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      hh = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    this.h[0] = (this.h[0] + a) >>> 0;
+    this.h[1] = (this.h[1] + b) >>> 0;
+    this.h[2] = (this.h[2] + c) >>> 0;
+    this.h[3] = (this.h[3] + d) >>> 0;
+    this.h[4] = (this.h[4] + e) >>> 0;
+    this.h[5] = (this.h[5] + f) >>> 0;
+    this.h[6] = (this.h[6] + g) >>> 0;
+    this.h[7] = (this.h[7] + hh) >>> 0;
+  }
+
+  _rotr(x, n) { return ((x >>> n) | (x << (32 - n))) >>> 0; }
+}
+Sha256.K = new Uint32Array([
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+]);
+Sha256._w = new Uint32Array(64);
