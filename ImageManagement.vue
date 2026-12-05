@@ -15,11 +15,6 @@
       <!-- 基本信息区：Registry 地址 + 鉴权 -->
       <div class="iu-body">
         <div class="iu-field">
-          <label class="iu-label">Registry 地址</label>
-          <input v-model.trim="baseUrl" type="text" placeholder="http://host:port/v2" class="iu-input" />
-        </div>
-
-        <div class="iu-field">
           <label class="iu-label">鉴权</label>
           <select v-model="authType" class="iu-input iu-sub">
             <option value="none">匿名（不填）</option>
