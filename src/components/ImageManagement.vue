@@ -58,13 +58,23 @@
           </div>
         </div>
 
-        <!-- 磁盘用量: 整个仓库 + 每项目 -->
-        <div v-if="loaded && totalUsageBytes > 0" class="iu-usage">
-          <div class="iu-usage-total">💾 仓库总磁盘用量 <b>{{ formatBytes(totalUsageBytes) }}</b><span class="iu-muted">（去重后）</span></div>
-          <div class="iu-usage-projects">
+        <!-- 磁盘用量: 初始为空, 点"获取"才扫全库统计 -->
+        <div v-if="loaded" class="iu-usage">
+          <div class="iu-usage-total">
+            💾 仓库总磁盘用量
+            <template v-if="usageLoading"><span class="iu-muted">统计中…</span></template>
+            <template v-else-if="totalUsageBytes > 0"><b>{{ formatBytes(totalUsageBytes) }}</b><span class="iu-muted">（去重后）</span></template>
+            <template v-else><span class="iu-muted">未统计</span></template>
+          </div>
+          <div v-if="!usageLoading && totalUsageBytes > 0" class="iu-usage-projects">
             <span v-for="p in projectUsage" :key="p.repo" class="iu-usage-chip">{{ p.repo }} {{ formatBytes(p.bytes) }}</span>
           </div>
-          <div class="iu-usage-note">按各镜像 manifest 引用的 blob 去重求和；跨项目共享的层在每个项目里各计一次</div>
+          <div class="iu-usage-note">
+            <button class="iu-btn iu-btn-sm iu-btn-outline" :disabled="usageLoading" @click="scanUsage">
+              {{ usageLoading ? '统计中…' : (totalUsageBytes > 0 ? '重新获取' : '获取') }}
+            </button>
+            <span>按各镜像 manifest 引用的 blob 去重求和；跨项目共享的层在每个项目里各计一次</span>
+          </div>
         </div>
 
         <!-- 错误提示 -->
@@ -314,9 +324,10 @@ const filterTag = ref('');
 // 全量镜像列表（扁平：每条 = { project, image, tag, digest, size, uploadTime, name, ref }）
 const allImages = ref([]);
 
-// 磁盘用量: 整个仓库 (去重) + 每项目
+// 磁盘用量: 整个仓库 (去重) + 每项目 (点"获取"才统计)
 const totalUsageBytes = ref(0);
 const projectUsage = ref([]); // [{ repo, bytes }]
+const usageLoading = ref(false);
 
 // 选中后的详情
 const selectedImage = ref(null);
@@ -446,16 +457,6 @@ async function loadAll() {
     const cat = await client.listRepositories();
     const repos = cat.repositories || [];
 
-    // 磁盘用量: 按 blob digest 去重 (registry 里 blob 只存一份)
-    const blobSizes = new Map(); // digest -> size, 全仓库去重
-    const projectBlobs = new Map(); // repo -> Map<digest, size>
-    const addBlob = (repo, digest, size) => {
-      if (!digest || !size) return;
-      blobSizes.set(digest, size);
-      if (!projectBlobs.has(repo)) projectBlobs.set(repo, new Map());
-      projectBlobs.get(repo).set(digest, size);
-    };
-
     // 2) 对每个仓库获取 tags，再获取每个 tag 的 manifest（digest/size/构建时间）
     for (const repo of repos) {
       try {
@@ -483,19 +484,15 @@ async function loadAll() {
                 return `${p.architecture || '?'}/${p.os || '?'}${p.variant ? '/' + p.variant : ''}`;
               });
               size = variants.reduce((s, v) => s + (v.size || 0), 0);
-              // 每个子 manifest: 用量计入其 layers + config; 第一个的 config created 作为构建时间
-              for (const v of variants) {
-                addBlob(repo, v.digest, v.size);
+              // 取第一个子 manifest 的 config created 作为构建时间
+              if (variants.length > 0) {
                 try {
-                  const sub = await client.getManifest(repo, v.digest);
-                  for (const l of sub.manifest.layers || []) addBlob(repo, l.digest, l.size);
-                  const cfgDesc = sub.manifest.config;
-                  if (cfgDesc) addBlob(repo, cfgDesc.digest, cfgDesc.size);
-                  if (v === variants[0] && cfgDesc?.digest) {
-                    try {
-                      const c = await client.getConfig(repo, cfgDesc.digest);
-                      if (c.created) uploadTime = c.created;
-                    } catch (e) {}
+                  const firstDigest = variants[0].digest;
+                  const sub = await client.getManifest(repo, firstDigest);
+                  const cfgDigest = sub.manifest.config?.digest;
+                  if (cfgDigest) {
+                    const cfg = await client.getConfig(repo, cfgDigest);
+                    if (cfg.created) uploadTime = cfg.created;
                   }
                 } catch (e) {}
               }
@@ -503,10 +500,7 @@ async function loadAll() {
               // 单 manifest
               const layers = manifestData.layers || [];
               size = layers.reduce((s, l) => s + (l.size || 0), 0);
-              for (const l of layers) addBlob(repo, l.digest, l.size);
-              const cfgDesc = manifestData.config;
-              if (cfgDesc) addBlob(repo, cfgDesc.digest, cfgDesc.size);
-              const cfgDigest = cfgDesc?.digest;
+              const cfgDigest = manifestData.config?.digest;
               if (cfgDigest) {
                 try {
                   const cfg = await client.getConfig(repo, cfgDigest);
@@ -536,12 +530,6 @@ async function loadAll() {
         // 单个仓库获取失败跳过
       }
     }
-
-    // 3) 磁盘用量汇总: 全仓库去重 + 每项目 (跨项目共享层各计一次)
-    totalUsageBytes.value = [...blobSizes.values()].reduce((s, n) => s + n, 0);
-    projectUsage.value = [...projectBlobs.entries()]
-      .map(([repo, m]) => ({ repo, bytes: [...m.values()].reduce((s, n) => s + n, 0) }))
-      .sort((a, b) => b.bytes - a.bytes);
   } catch (err) {
     errorMsg.value = err?.message || String(err);
   } finally {
@@ -552,6 +540,69 @@ async function loadAll() {
 
 function applyFilters() {
   // 仅改变 computed 过滤，无需重新加载
+}
+
+// ===== 磁盘用量: 点"获取"才扫全库统计 (按 blob digest 去重) =====
+async function scanUsage() {
+  if (usageLoading.value) return;
+  usageLoading.value = true;
+  errorMsg.value = '';
+  try {
+    const client = new OciClient({
+      baseUrl: baseUrl.value,
+      auth: buildAuth(),
+      abortSignal: new AbortController().signal,
+    });
+    const blobSizes = new Map(); // digest -> size, 全仓库去重
+    const projectBlobs = new Map(); // repo -> Map<digest, size>
+    const addBlob = (repo, digest, size) => {
+      if (!digest || !size) return;
+      blobSizes.set(digest, size);
+      if (!projectBlobs.has(repo)) projectBlobs.set(repo, new Map());
+      projectBlobs.get(repo).set(digest, size);
+    };
+
+    const cat = await client.listRepositories();
+    for (const repo of cat.repositories || []) {
+      let tags = [];
+      try {
+        tags = (await client.listTags(repo)).tags || [];
+      } catch (e) { continue; }
+      for (const tag of tags) {
+        try {
+          const { manifest } = await client.getManifest(repo, tag);
+          const isIndex = (manifest.mediaType || '').includes('index');
+          if (isIndex) {
+            // 多架构 index: 展开每个子 manifest 的 layers + config
+            for (const v of manifest.manifests || []) {
+              addBlob(repo, v.digest, v.size);
+              try {
+                const sub = await client.getManifest(repo, v.digest);
+                for (const l of sub.manifest.layers || []) addBlob(repo, l.digest, l.size);
+                const cfg = sub.manifest.config;
+                if (cfg) addBlob(repo, cfg.digest, cfg.size);
+              } catch (e) {}
+            }
+          } else {
+            for (const l of manifest.layers || []) addBlob(repo, l.digest, l.size);
+            const cfg = manifest.config;
+            if (cfg) addBlob(repo, cfg.digest, cfg.size);
+          }
+        } catch (e) {
+          // 单个 tag 失败跳过
+        }
+      }
+    }
+
+    totalUsageBytes.value = [...blobSizes.values()].reduce((s, n) => s + n, 0);
+    projectUsage.value = [...projectBlobs.entries()]
+      .map(([repo, m]) => ({ repo, bytes: [...m.values()].reduce((s, n) => s + n, 0) }))
+      .sort((a, b) => b.bytes - a.bytes);
+  } catch (err) {
+    errorMsg.value = `磁盘用量统计失败: ${err?.message || err}`;
+  } finally {
+    usageLoading.value = false;
+  }
 }
 
 function resetFilters() {
@@ -967,7 +1018,7 @@ async function doDeleteGroup() {
   font-size: 12px; color: #425062;
 }
 .iu-usage-chip b { color: #1f2933; }
-.iu-usage-note { font-size: 11px; color: #8b95a5; margin-top: 8px; }
+.iu-usage-note { font-size: 11px; color: #8b95a5; margin-top: 8px; display: flex; align-items: center; gap: 8px; }
 
 /* 分页 */
 .iu-pager {
