@@ -60,6 +60,8 @@
 
         <!-- 错误提示 -->
         <div v-if="errorMsg" class="iu-result iu-error"><b>❌ 错误</b><div>{{ errorMsg }}</div></div>
+        <!-- 成功提示 -->
+        <div v-if="successMsg" class="iu-result iu-success"><b>✅</b><div>{{ successMsg }}</div></div>
 
         <!-- 镜像列表 -->
         <div v-if="filteredImages.length === 0 && !loading && loaded" class="iu-empty">
@@ -263,6 +265,7 @@ const username = ref('admin');
 const password = ref('harbor123');
 const token = ref('');
 const errorMsg = ref('');
+const successMsg = ref('');
 
 const loading = ref(false);
 const loaded = ref(false);
@@ -356,6 +359,7 @@ function splitName(name) {
 // ===== 加载 =====
 async function loadAll() {
   errorMsg.value = '';
+  successMsg.value = '';
   loading.value = true;
   loaded.value = false;
   allImages.value = [];
@@ -518,7 +522,6 @@ async function selectImage(img) {
     } else {
       errorMsg.value = err?.message || String(err);
     }
-    view.value = 'tags';  // 查看详情失败，回到列表
   } finally {
     loading.value = false;
   }
@@ -563,6 +566,7 @@ async function doEditTag() {
   }
   showEditTag.value = false;
   errorMsg.value = '';
+  successMsg.value = '';
   loading.value = true;
   try {
     const client = new OciClient({
@@ -577,8 +581,9 @@ async function doEditTag() {
       tag: newTag.value,
       ref: `${img.name}:${newTag.value}`,
     });
-    errorMsg.value = `已新增 Tag ${newTag.value}`;
+    successMsg.value = `已新增 Tag ${newTag.value}`;
   } catch (err) {
+    successMsg.value = '';
     errorMsg.value = err?.message || String(err);
   } finally {
     loading.value = false;
@@ -596,6 +601,7 @@ async function doDeleteTag() {
   const img = delTagImg.value;
   showDeleteTag.value = false;
   errorMsg.value = '';
+  successMsg.value = '';
   loading.value = true;
   try {
     const client = new OciClient({
@@ -607,8 +613,9 @@ async function doDeleteTag() {
     allImages.value = allImages.value.filter((x) => x.ref !== img.ref);
     if (selectedImage.value && selectedImage.value.ref === img.ref) selectedImage.value = null;
     manifest.value = null;
-    errorMsg.value = `已删除 Tag ${img.tag}`;
+    successMsg.value = `已删除 Tag ${img.tag}`;
   } catch (err) {
+    successMsg.value = '';
     errorMsg.value = err?.message || String(err);
   } finally {
     loading.value = false;
@@ -625,6 +632,7 @@ function confirmDelete(img) {
 async function doDelete() {
   showDeleteConfirm.value = false;
   errorMsg.value = '';
+  successMsg.value = '';
   loading.value = true;
   const img = selectedImage.value;
   try {
@@ -639,8 +647,9 @@ async function doDelete() {
     if (selectedImage.value && selectedImage.value.ref === img.ref) selectedImage.value = null;
     manifest.value = null;
     configInfo.value = null;
-    errorMsg.value = `已删除 ${delRef.value}`;
+    successMsg.value = `已删除 ${delRef.value}`;
   } catch (err) {
+    successMsg.value = '';
     errorMsg.value = err?.message || String(err);
   } finally {
     loading.value = false;
@@ -742,6 +751,7 @@ async function doDelete() {
 /* 结果提示 */
 .iu-result { margin-top: 8px; padding: 10px 14px; border-radius: 10px; font-size: 14px; line-height: 1.6; word-break: break-all; }
 .iu-error { background: #fdecec; border: 1px solid #f2caca; color: #c53030; }
+.iu-success { background: #edf7f0; border: 1px solid #c3e2cd; color: #276749; }
 
 /* 删除确认弹窗 */
 .iu-modal { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
