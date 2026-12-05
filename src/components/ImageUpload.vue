@@ -167,6 +167,7 @@
               </span>
               <span class="iu-layer-pct">
                 <template v-if="ls && (ls.status === 'done' || ls.status === 'mounted' || ls.status === 'skipped')">✔ 完成<template v-if="ls.elapsedMs != null"> · {{ fmtMs(ls.elapsedMs) }}</template></template>
+                <template v-else-if="ls && ls.status === 'compressing'">压缩中</template>
                 <template v-else-if="ls && ls.status === 'failed'">✕ 失败</template>
               </span>
             </div>
@@ -355,6 +356,7 @@ const speedText = computed(() => {
 // 注意: performance.memory 不计 ArrayBuffer backing store (层字节/压缩 blob 都不在 JS 堆里),
 // 所以必须加上客户端上报的 memInflight 才接近上传实际占用的内存。
 const memText = computed(() => {
+  if (!uploading.value) return ''; // 只在上传中显示; 完成/中止后不再显示
   const heap = (typeof performance !== 'undefined' && performance.memory) ? performance.memory.usedJSHeapSize : 0;
   const total = heap + (progress.memInflight || 0);
   if (total <= 0) return '';

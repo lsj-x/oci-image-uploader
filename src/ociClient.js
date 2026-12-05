@@ -69,6 +69,13 @@ export class OciClient {
     this._workerCount = 0;
     // Abort controller for graceful abort (network interrupt / close page / abort button)
     this.abortSignal = abortSignal;
+    // 中止时立即终止压缩 worker 池并 reject 所有在途压缩任务, 让取消"秒停"
+    // (worker 压缩本身不可中断, 只能 terminate; 每个上传用独立 OciClient, 终止后不复用)
+    if (abortSignal) {
+      const onAbort = () => this._abortWorkers();
+      if (abortSignal.aborted) this._abortWorkers();
+      else abortSignal.addEventListener('abort', onAbort, { once: true });
+    }
   }
 
   /**
@@ -532,10 +539,11 @@ export class OciClient {
     // 在途内存 (供 UI 显示): 压缩中层的原始字节 (worker 内) + 上传中层的压缩 blob (主线程)。
     // performance.memory 不计 ArrayBuffer backing store, 必须靠这里补上。
     let memInflight = 0;
-    // 进度回调包装: 注入当前在途内存
-    const onProgressMem = (p) => onProgress({ ...p, memInflight });
+    // 进度回调包装: 注入当前在途内存; 中止后不再上报 (避免取消后 UI 还跳动)
+    const onProgressMem = (p) => { if (this.abortSignal?.aborted) return; onProgress({ ...p, memInflight }); };
     const waitSlot = async (size) => {
       while (inFlightBytes + size > PIPELINE_MAX_INFLIGHT_BYTES) {
+        if (this.abortSignal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
         const pending = [...pipelineJobs.values()].filter((j) => !j.done);
         if (pending.length === 0) break;
         await Promise.race(pending.map((j) => j.p));
@@ -561,6 +569,8 @@ export class OciClient {
         await waitSlot(size);
         const raw = await data.takeBuffer(size);
         const jobP = (async () => {
+          // 中止后不再启动新压缩 (worker 池已被 terminate, 防止重建后后台空跑)
+          if (this.abortSignal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
           let held = size; memInflight += size; // 原始字节 (transfer 给 worker 后仍算本 tab 内存)
           try {
             const { blob, digest, size: csize } = await this._gzipAndDigestBuffer(raw, (sent) => {
@@ -584,8 +594,11 @@ export class OciClient {
             onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: csize, totalBytes, phase: 'uploaded', layerStates });
             return { digest, size: csize, mounted: st === 'mounted' };
           } catch (err) {
-            layerStates[idx] = { ...(layerStates[idx] || {}), status: 'failed', error: err?.message || String(err) };
-            onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'failed', layerStates });
+            // 用户取消 (AbortError) 不刷"失败"状态: 整个上传已中止, UI 显示"已中断"
+            if (err?.name !== 'AbortError') {
+              layerStates[idx] = { ...(layerStates[idx] || {}), status: 'failed', error: err?.message || String(err) };
+              onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'failed', layerStates });
+            }
             throw err;
           } finally {
             memInflight -= held;
@@ -612,9 +625,12 @@ export class OciClient {
       return true;
     });
 
-    // 等全部流水线 job 完成 (job 失败在此 reject, 中止上传)
+    // 等全部流水线 job 完成 (job 失败在此 reject, 中止上传)。
+    // 与 abort 竞速: 取消时立即抛 AbortError, 不等"压缩中"的 job 跑完。
+    const abortP = this._abortPromise();
+    abortP.catch(() => {}); // 无 job / 未 abort 时避免 unhandled rejection
     for (const [entryName, job] of pipelineJobs) {
-      doneByEntry.set(entryName, await job.p);
+      doneByEntry.set(entryName, await Promise.race([job.p, abortP]));
     }
 
     const layers = plan.layers.map((l) => {
@@ -837,7 +853,8 @@ export class OciClient {
       let header;
       try {
         header = await data.readExact(512);
-      } catch {
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err; // 用户取消: 不能当 EOF 吞掉
         break; // EOF (some tars omit the trailing zero blocks)
       }
       if (this._isZeroBlock(header)) break; // end-of-archive marker
@@ -1458,10 +1475,11 @@ export class OciClient {
   /** 分块压缩: chunks 是主线程按 64MB 切的 ArrayBuffer[], Worker 拼接压缩。返回 {digest, compressed} 或 null。 */
   _poolGzipChunks(chunks) {
     if (typeof Worker === 'undefined' || typeof crypto === 'undefined' || !crypto.subtle) return Promise.resolve(null);
+    if (this.abortSignal?.aborted) return Promise.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
     this._ensureWorkers();
     const bufs = chunks.map(c => c.buffer);
-    return new Promise((resolve) => {
-      this._workerQueue.push({ chunks: bufs, transfer: bufs, resolve });
+    return new Promise((resolve, reject) => {
+      this._workerQueue.push({ chunks: bufs, transfer: bufs, resolve, reject });
       this._pumpWorkerPool();
     });
   }
@@ -1479,9 +1497,10 @@ export class OciClient {
    *  流水线路径用: 层字节刚缓冲出来就 transfer 给 Worker。 */
   _poolGzipBuffer(buf) {
     if (typeof Worker === 'undefined' || typeof crypto === 'undefined' || !crypto.subtle) return Promise.resolve(null);
+    if (this.abortSignal?.aborted) return Promise.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
     this._ensureWorkers();
-    return new Promise((resolve) => {
-      const job = { chunks: [buf], transfer: [buf], resolve };
+    return new Promise((resolve, reject) => {
+      const job = { chunks: [buf], transfer: [buf], resolve, reject };
       this._workerQueue.push(job);
       this._pumpWorkerPool();
     });
@@ -1493,17 +1512,56 @@ export class OciClient {
       const job = this._workerQueue.shift();
       if (!job) break;
       w.busy = true;
+      w._job = job; // 在途任务 (abort 时 reject 用)
       const myResolve = job.resolve;
+      const myReject = job.reject;
       w.onmessage = (e) => {
         const d = e.data;
         w.busy = false;
         w.onmessage = null;
+        w._job = null;
         myResolve(d && !d.error ? { digest: d.digest, compressed: d.compressed } : null);
         this._pumpWorkerPool(); // free this worker -> next job
+      };
+      w.onerror = (e) => {
+        w.busy = false;
+        w.onmessage = null;
+        w.onerror = null;
+        w._job = null;
+        myReject(new Error('Worker error: ' + (e && e.message || 'unknown')));
       };
       const id = (w._id = (w._id || 0) + 1);
       w.postMessage({ id, chunks: job.chunks }, job.transfer || []);
     }
+  }
+
+  /** 中止: reject 所有排队/在途的压缩任务并 terminate 全部 worker。
+   *  取消上传时调用, 让"压缩中"的层立即失败, 而不是等压缩跑完 (大层可达 30s+)。 */
+  _abortWorkers() {
+    if (!this._workers) return;
+    const err = Object.assign(new Error('Aborted'), { name: 'AbortError' });
+    for (const job of this._workerQueue) { if (job.reject) job.reject(err); }
+    this._workerQueue.length = 0;
+    for (const w of this._workers) {
+      if (w._job && w._job.reject) w._job.reject(err);
+      w._job = null;
+      try { w.terminate(); } catch { /* already terminated */ }
+    }
+    this._workers = null; // 每个上传独立 OciClient, 终止后不复用
+  }
+
+  /** 一个在 abort 时 reject 的 promise; 无 signal 时永不 settle。
+   *  用于和"等 job 完成"竞速, 让取消立即抛出而不是等压缩/上传跑完。 */
+  _abortPromise() {
+    if (!this.abortSignal) return new Promise(() => {});
+    if (this.abortSignal.aborted) {
+      return Promise.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    }
+    return new Promise((_, rej) => {
+      this.abortSignal.addEventListener('abort', () => {
+        rej(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      }, { once: true });
+    });
   }
 
   // ---------- compression + digest (streaming, memory-safe) ----------
