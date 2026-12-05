@@ -424,6 +424,7 @@ export class OciClient {
         layerStates[idx] = { digest: '', status: 'pending', bytes: 0, size: 0, startedAt: Date.now() };
         // 包装 onProgress: 每层 bytes 更新进 layerStates[idx] (docker push 式每层独立进度)
         const layerProgress = (p) => {
+          if (p && p.digest) layerStates[idx].digest = p.digest; // digest 已知即显示 (OCI 层 manifest 里就有)
           if (p && p.layerBytes != null) { layerStates[idx].bytes = p.layerBytes; layerStates[idx].status = (p.phase === 'compressing') ? 'compressing' : 'uploading'; }
           if (p && p.layerSize) layerStates[idx].size = p.layerSize;
           if (p && p.phase === 'uploaded') { layerStates[idx].status = 'done'; layerStates[idx].bytes = layerStates[idx].size; }
@@ -913,10 +914,19 @@ export class OciClient {
         : `Invalid docker-archive: layer ${layerName} not found`);
     }
     if (kind === 'oci') {
-      const bytes = await this._readEntryBytes(file, entry);
-      const digest = `sha256:${await this._sha256Hex(bytes)}`;
+      // OCI 层 digest 在 manifest 里已知 (layerName = sha256:<hex>), 先报出来让 UI 立即可见
+      const digest = layerName;
       if (onProgress) onProgress({ phase: 'uploading', layerIndex: i + 1, totalLayers: total, digest });
-      const st = await this._ensureBlob(name, digest, bytes, undefined, mountFrom);
+      const bytes = await this._readEntryBytes(file, entry);
+      // 完整性校验: blob 必须与 manifest 声明的 digest 一致 (不一致 = 文件损坏, 明确报错)
+      const actual = `sha256:${await this._sha256Hex(bytes)}`;
+      if (actual !== digest) {
+        throw new Error(`Layer digest mismatch: manifest ${digest}, actual ${actual}`);
+      }
+      // 分块上传 (4MB/块), 避免单 PATCH 大 blob 撞 registry 读超时 (zot 60s)
+      const st = await this._ensureBlobChunked(name, digest, bytes, bytes.byteLength, undefined, (sent) => {
+        if (onProgress) onProgress({ phase: 'uploading', layerIndex: i + 1, totalLayers: total, layerBytes: sent, layerSize: bytes.byteLength, digest });
+      }, mountFrom);
       return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest, size: bytes.byteLength, mounted: st === 'mounted' };
     }
     const layerDigest = await this._digestAndGzipForUpload(name, layerName, file, entry, onProgress, i, total, mountFrom);
@@ -1235,7 +1245,8 @@ export class OciClient {
     let offset = 0;
     while (offset < size) {
       const end = Math.min(offset + this.chunkSize, size);
-      const chunk = blob.slice(offset, end); // Blob.slice is lazy, no copy
+      // Blob.slice / TypedArray.subarray 均惰性视图, 无拷贝; ArrayBuffer 包一层视图再 subarray
+      const chunk = (blob instanceof Blob) ? blob.slice(offset, end) : new Uint8Array(blob).subarray(offset, end);
       location = await this._patchChunkWithRetry(location, chunk, offset, end, size);
       offset = end;
       if (onSent) onSent(offset);
