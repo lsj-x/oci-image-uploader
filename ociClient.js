@@ -541,6 +541,83 @@ export class OciClient {
     return res;
   }
 
+  // ---------- registry management API ----------
+
+  /** GET /v2/_catalog -> { repositories: [...] } */
+  async listRepositories() {
+    const url = `${this.baseUrl}/_catalog`;
+    const res = await fetch(url, { method: 'GET', headers: this._headers(), signal: this.abortSignal });
+    if (!res.ok) throw new Error(`Catalog failed (${res.status})`);
+    return res.json();
+  }
+
+  /** GET /v2/{name}/tags/list -> { name, tags: [...] } */
+  async listTags(name) {
+    const url = `${this.baseUrl}/${encodeURIComponent(name)}/tags/list`;
+    const res = await fetch(url, { method: 'GET', headers: this._headers(), signal: this.abortSignal });
+    if (!res.ok) throw new Error(`Tags list failed (${res.status})`);
+    return res.json();
+  }
+
+  /** GET /v2/{name}/manifests/{reference} -> { manifest, digest } */
+  async getManifest(name, reference) {
+    const url = `${this.baseUrl}/${encodeURIComponent(name)}/manifests/${encodeURIComponent(reference)}`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: this._headers({
+        'Accept': 'application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json',
+      }),
+      signal: this.abortSignal,
+    });
+    if (!res.ok) throw new Error(`Get manifest failed (${res.status})`);
+    const body = await res.json();
+    const digest = res.headers.get('Docker-Content-Digest') || `sha256:unknown`;
+    return { manifest: body, digest };
+  }
+
+  /** DELETE /v2/{name}/manifests/{reference} -> 202 Accepted */
+  async deleteManifest(name, reference) {
+    const url = `${this.baseUrl}/${encodeURIComponent(name)}/manifests/${encodeURIComponent(reference)}`;
+    const res = await fetch(url, { method: 'DELETE', headers: this._headers(), signal: this.abortSignal });
+    if (!(res.status === 202 || res.status === 200 || res.status === 204)) {
+      const t = await res.text().catch(() => '');
+      throw new Error(`Delete manifest failed (${res.status}): ${t}`);
+    }
+    return res;
+  }
+
+  /** GET manifest by tag then PUT it to a new tag (copy/rename tag). Returns new digest. */
+  async copyManifest(name, srcTag, dstTag) {
+    const m = await this.getManifest(name, srcTag);
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(m.manifest));
+    const res = await this._putManifest(name, dstTag, manifestBytes);
+    const digest = res.headers.get('Docker-Content-Digest') || m.digest;
+    return { digest };
+  }
+
+  /** GET /v2/{name}/blobs/{digest} -> config JSON (for build info) */
+  async getConfig(name, digest) {
+    const ref = digest.startsWith('sha256:') ? digest : `sha256:${digest}`;
+    const url = `${this.baseUrl}/${encodeURIComponent(name)}/blobs/${encodeURIComponent(ref)}`;
+    const res = await fetch(url, { method: 'GET', headers: this._headers(), signal: this.abortSignal });
+    if (!res.ok) throw new Error(`Get config failed (${res.status})`);
+    return res.json();
+  }
+
+  /** HEAD /v2/{name}/blobs/{digest} -> { exists, size, contentType } */
+  async getBlobInfo(name, digest) {
+    const ref = digest.startsWith('sha256:') ? digest : `sha256:${digest}`;
+    const url = `${this.baseUrl}/${encodeURIComponent(name)}/blobs/${encodeURIComponent(ref)}`;
+    const res = await fetch(url, { method: 'HEAD', headers: this._headers(), signal: this.abortSignal });
+    if (res.status === 404) return { exists: false };
+    if (!res.ok) throw new Error(`Blob info failed (${res.status})`);
+    return {
+      exists: true,
+      size: Number(res.headers.get('Content-Length') || 0),
+      contentType: res.headers.get('Content-Type') || 'application/octet-stream',
+    };
+  }
+
   // ---------- tar parsing (docker-archive) ----------
 
   async _indexTar(file) {

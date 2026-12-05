@@ -1,0 +1,655 @@
+<template>
+  <div class="iu">
+    <div class="iu-card">
+      <!-- 头部 -->
+      <div class="iu-head">
+        <div class="iu-title">
+          <span class="iu-title-ic">🖼️</span>
+          <div>
+            <div class="iu-title-txt">镜像管理</div>
+            <div class="iu-title-sub">浏览仓库 · 按项目/镜像/Tag 筛选 · 查看详情 · 删除</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 基本信息区：Registry 地址 + 鉴权 -->
+      <div class="iu-body">
+        <div class="iu-field">
+          <label class="iu-label">Registry 地址</label>
+          <div class="iu-row2">
+            <div style="flex: 1;">
+              <input v-model.trim="baseUrl" type="text" placeholder="http://host:port/v2" class="iu-input" />
+            </div>
+            <div class="iu-field-tag">
+              <button class="iu-btn" :disabled="loading" @click="loadAll">🔄 加载镜像</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="iu-field">
+          <label class="iu-label">鉴权</label>
+          <select v-model="authType" class="iu-input iu-sub">
+            <option value="none">匿名（不填）</option>
+            <option value="basic">账号密码（Basic）</option>
+            <option value="bearer">Bearer Token</option>
+          </select>
+          <template v-if="authType === 'basic'">
+            <input v-model.trim="username" type="text" placeholder="用户名（如 admin）" class="iu-input iu-sub" />
+            <input v-model="password" type="password" placeholder="密码" class="iu-input" />
+          </template>
+          <template v-if="authType === 'bearer'">
+            <input v-model.trim="token" type="password" placeholder="Bearer token" class="iu-input" />
+          </template>
+        </div>
+
+        <!-- 筛选：项目名 / 镜像名 / Tag 组合筛选 -->
+        <div class="iu-field">
+          <label class="iu-label">筛选（项目名 / 镜像名 / Tag，可组合）</label>
+          <div class="iu-row3">
+            <div style="flex: 1;">
+              <input v-model.trim="filterRepo" type="text" placeholder="项目名（模糊）" class="iu-input" />
+            </div>
+            <div style="flex: 1;">
+              <input v-model.trim="filterImage" type="text" placeholder="镜像名（模糊）" class="iu-input" />
+            </div>
+            <div style="flex: 1;">
+              <input v-model.trim="filterTag" type="text" placeholder="Tag（模糊）" class="iu-input" />
+            </div>
+            <div class="iu-field-tag">
+              <button class="iu-btn iu-btn-outline" @click="applyFilters">应用筛选</button>
+              <button class="iu-btn iu-btn-outline iu-btn-sm" @click="resetFilters">重置</button>
+            </div>
+          </div>
+          <div class="iu-filter-hint">
+            匹配 {{ filteredImages.length }} / {{ allImages.length }} 条镜像
+          </div>
+        </div>
+
+        <!-- 错误提示 -->
+        <div v-if="errorMsg" class="iu-result iu-error"><b>❌ 错误</b><div>{{ errorMsg }}</div></div>
+
+        <!-- 镜像列表 -->
+        <div v-if="filteredImages.length === 0 && !loading && loaded" class="iu-empty">
+          暂无匹配的镜像
+        </div>
+        <table v-if="filteredImages.length > 0" class="iu-table">
+          <thead>
+            <tr>
+              <th>项目名</th>
+              <th>镜像名</th>
+              <th>Tag</th>
+              <th>Digest</th>
+              <th>大小</th>
+              <th>上传时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(img, i) in filteredImages" :key="i" class="iu-table-row" @click="selectImage(img)">
+              <td class="iu-table-cell"><span class="iu-table-repo">{{ img.project }}</span></td>
+              <td class="iu-table-cell">{{ img.image }}</td>
+              <td class="iu-table-cell"><span class="iu-table-tag">{{ img.tag }}</span></td>
+              <td class="iu-table-cell">
+                <span class="iu-table-digest">{{ img.digest.slice(7, 19) }}…</span>
+              </td>
+              <td class="iu-table-cell">{{ formatBytes(img.size) }}</td>
+              <td class="iu-table-cell">{{ img.uploadTime || '未知' }}</td>
+              <td class="iu-table-cell">
+                <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openEditTag(img)">✏️ 改 Tag</button>
+                <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openDeleteTag(img)">🏷️ 删 Tag</button>
+                <button class="iu-btn iu-btn-sm iu-btn-danger" @click.stop="confirmDelete(img)">🗑️ 删镜像</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+
+        <!-- 选中后的详情面板 -->
+        <div v-if="selectedImage" class="iu-detail">
+          <div class="iu-detail-header">
+            <div>
+              <div class="iu-detail-title">{{ selectedImage.project }}/{{ selectedImage.image }}:{{ selectedImage.tag }}</div>
+              <div class="iu-detail-sub">Digest：{{ selectedImage.digest }}</div>
+              <div class="iu-detail-url">🔗 完整 URL：{{ fullImageUrl }}</div>
+            </div>
+            <div class="iu-detail-actions">
+              <button class="iu-btn iu-btn-sm iu-btn-outline" @click="selectedImage = null">← 返回列表</button>
+              <button class="iu-btn iu-btn-sm iu-btn-danger" @click="confirmDelete(selectedImage)">🗑️ 删除此镜像</button>
+            </div>
+          </div>
+
+          <!-- 构建信息 -->
+          <div v-if="configInfo && !configLoading" class="iu-manifest-section">
+            <div class="iu-section-title">🏗️ 构建信息</div>
+            <table class="iu-table iu-table-compact">
+              <tbody>
+                <tr class="iu-table-row"><td class="iu-table-cell" style="width:30%">架构</td><td class="iu-table-cell">{{ configInfo.architecture }}</td></tr>
+                <tr class="iu-table-row"><td class="iu-table-cell">操作系统</td><td class="iu-table-cell">{{ configInfo.os }}</td></tr>
+                <tr class="iu-table-row"><td class="iu-table-cell">创建时间</td><td class="iu-table-cell">{{ configInfo.created }}</td></tr>
+                <tr class="iu-table-row"><td class="iu-table-cell">工作目录</td><td class="iu-table-cell">{{ configInfo.config?.WorkingDir || '—' }}</td></tr>
+                <tr class="iu-table-row"><td class="iu-table-cell">用户</td><td class="iu-table-cell">{{ configInfo.config?.User || '—' }}</td></tr>
+                <tr class="iu-table-row"><td class="iu-table-cell">入口点</td><td class="iu-table-cell">{{ arrayText(configInfo.config?.Entrypoint) }}</td></tr>
+                <tr class="iu-table-row"><td class="iu-table-cell">命令</td><td class="iu-table-cell">{{ arrayText(configInfo.config?.Cmd) }}</td></tr>
+                <tr class="iu-table-row"><td class="iu-table-cell">环境变量</td><td class="iu-table-cell" style="font-family:monospace;font-size:11px;max-height:120px;overflow:auto">{{ arrayText(configInfo.config?.Env, true) }}</td></tr>
+                <tr class="iu-table-row"><td class="iu-table-cell">暴露端口</td><td class="iu-table-cell">{{ objectKeys(configInfo.config?.ExposedPorts) }}</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div v-if="configLoading" class="iu-empty" style="text-align:left;padding:8px 14px;">读取构建信息…</div>
+
+          <div v-if="manifest" class="iu-manifest">
+            <div class="iu-manifest-section">
+              <div class="iu-section-title">📋 Manifest</div>
+              <pre class="iu-json">{{ formatJson(manifest) }}</pre>
+            </div>
+
+            <div v-if="manifest.layers && manifest.layers.length" class="iu-manifest-section">
+              <div class="iu-section-title">📦 Layers ({{ manifest.layers.length }})</div>
+              <table class="iu-table iu-table-compact">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Digest</th>
+                    <th>MediaType</th>
+                    <th>Size</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(layer, i) in manifest.layers" :key="i" class="iu-table-row">
+                    <td class="iu-table-cell iu-table-num">{{ i + 1 }}</td>
+                    <td class="iu-table-cell"><span class="iu-table-digest">{{ layer.digest.slice(7, 19) }}…</span></td>
+                    <td class="iu-table-cell">{{ layer.mediaType }}</td>
+                    <td class="iu-table-cell">{{ formatBytes(layer.size) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- 删除确认 -->
+        <div v-if="showDeleteConfirm" class="iu-modal">
+          <div class="iu-modal-content">
+            <div class="iu-modal-title">⚠️ 确认删除镜像</div>
+            <div class="iu-modal-body">
+              即将删除 <b>{{ delRef }}</b>，该操作不可逆，已上传的镜像将被移除。
+            </div>
+            <div class="iu-modal-actions">
+              <button class="iu-btn iu-btn-sm iu-btn-outline" @click="showDeleteConfirm = false">取消</button>
+              <button class="iu-btn iu-btn-sm iu-btn-danger" @click="doDelete">确认删除</button>
+            </div>
+          </div>
+        </div>
+        <!-- 修改 Tag 弹窗 -->
+        <div v-if="showEditTag" class="iu-modal">
+          <div class="iu-modal-content">
+            <div class="iu-modal-title">✏️ 修改 Tag</div>
+            <div class="iu-modal-body">
+              将 <b>{{ editTagImg.ref }}</b> 的 manifest 复制到新 Tag：
+              <div style="margin-top:10px;">
+                <input v-model="newTag" type="text" placeholder="新 Tag" class="iu-input" />
+              </div>
+            </div>
+            <div class="iu-modal-actions">
+              <button class="iu-btn iu-btn-sm iu-btn-outline" @click="showEditTag = false">取消</button>
+              <button class="iu-btn iu-btn-sm" @click="doEditTag">确认修改</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 删除 Tag 弹窗 -->
+        <div v-if="showDeleteTag" class="iu-modal">
+          <div class="iu-modal-content">
+            <div class="iu-modal-title">🏷️ 删除 Tag</div>
+            <div class="iu-modal-body">
+              删除 <b>{{ delTagRef }}</b> 的 Tag 引用（manifest 本身若被其他 Tag 引用则保留）。
+            </div>
+            <div class="iu-modal-actions">
+              <button class="iu-btn iu-btn-sm iu-btn-outline" @click="showDeleteTag = false">取消</button>
+              <button class="iu-btn iu-btn-sm iu-btn-danger" @click="doDeleteTag">确认删除 Tag</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 删除镜像弹窗 -->
+        <div v-if="showDeleteConfirm" class="iu-modal">
+          <div class="iu-modal-content">
+            <div class="iu-modal-title">⚠️ 确认删除镜像</div>
+            <div class="iu-modal-body">
+              即将删除 <b>{{ delRef }}</b> 的 manifest，该操作不可逆。
+            </div>
+            <div class="iu-modal-actions">
+              <button class="iu-btn iu-btn-sm iu-btn-outline" @click="showDeleteConfirm = false">取消</button>
+              <button class="iu-btn iu-btn-sm iu-btn-danger" @click="doDelete">确认删除镜像</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, reactive, computed } from 'vue';
+import { OciClient } from './ociClient.js';
+
+// ===== 状态 =====
+const baseUrl = ref('http://127.0.0.1:8080/v2');
+const authType = ref('none');
+const username = ref('');
+const password = ref('');
+const token = ref('');
+const errorMsg = ref('');
+
+const loading = ref(false);
+const loaded = ref(false);
+
+// 筛选条件
+const filterRepo = ref('');
+const filterImage = ref('');
+const filterTag = ref('');
+
+// 全量镜像列表（扁平：每条 = { project, image, tag, digest, size, uploadTime, name, ref }）
+const allImages = ref([]);
+
+// 选中后的详情
+const selectedImage = ref(null);
+const manifest = ref(null);
+const configInfo = ref(null); // 构建信息 (config JSON)
+const configLoading = ref(false);
+
+// 删除确认
+const showDeleteConfirm = ref(false);
+const delRef = ref('');
+// 修改 Tag 弹窗
+const showEditTag = ref(false);
+const editTagImg = ref(null);
+const newTag = ref('');
+// 删除 Tag 弹窗
+const showDeleteTag = ref(false);
+const delTagImg = ref(null);
+const delTagRef = ref('');
+
+const fullImageUrl = computed(() => {
+  if (!selectedImage.value) return '';
+  return `${baseUrl.value}/v2/${selectedImage.value.name}/manifests/${selectedImage.value.tag}`;
+});
+
+// 数组/对象文本化
+function arrayText(arr, multiLine = false) {
+  if (!arr || !Array.isArray(arr)) return '—';
+  if (arr.length === 0) return '—';
+  return multiLine ? arr.join('\n') : arr.join(', ');
+}
+function objectKeys(obj) {
+  if (!obj) return '—';
+  return Object.keys(obj).join(', ') || '—';
+}
+
+// ===== 筛选结果 =====
+const filteredImages = computed(() => {
+  const r = filterRepo.value.toLowerCase();
+  const i = filterImage.value.toLowerCase();
+  const t = filterTag.value.toLowerCase();
+  return allImages.value.filter((img) => {
+    if (r && !img.project.toLowerCase().includes(r)) return false;
+    if (i && !img.image.toLowerCase().includes(i)) return false;
+    if (t && !img.tag.toLowerCase().includes(t)) return false;
+    return true;
+  });
+});
+
+// ===== 工具 =====
+function buildAuth() {
+  if (authType.value === 'basic') return { type: 'basic', user: username.value, pass: password.value };
+  if (authType.value === 'bearer') return { type: 'bearer', token: token.value };
+  return { type: 'none' };
+}
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let ix = 0;
+  let n = bytes;
+  while (n >= 1024 && ix < units.length - 1) {
+    n /= 1024;
+    ix += 1;
+  }
+  return `${n.toFixed(ix === 0 ? 0 : 2)} ${units[ix]}`;
+}
+
+function formatJson(obj) {
+  return JSON.stringify(obj, null, 2);
+}
+
+// 解析 registry name 为 project/image（支持 a/b/c 多级，project=第一段，image=其余）
+function splitName(name) {
+  const parts = name.split('/');
+  if (parts.length === 1) return { project: '', image: name };
+  return { project: parts[0], image: parts.slice(1).join('/') };
+}
+
+// ===== 加载 =====
+async function loadAll() {
+  errorMsg.value = '';
+  loading.value = true;
+  loaded.value = false;
+  allImages.value = [];
+  selectedImage.value = null;
+  manifest.value = null;
+
+  try {
+    const client = new OciClient({
+      baseUrl: baseUrl.value,
+      auth: buildAuth(),
+      abortSignal: new AbortController().signal,
+    });
+
+    // 1) 获取所有仓库
+    const cat = await client.listRepositories();
+    const repos = cat.repositories || [];
+
+    // 2) 对每个仓库获取 tags，再获取每个 tag 的 manifest（digest/size/上传时间）
+    for (const repo of repos) {
+      try {
+        const tagsData = await client.listTags(repo);
+        const tags = tagsData.tags || [];
+        for (const tag of tags) {
+          try {
+            const m = await client.getManifest(repo, tag);
+            const { project, image } = splitName(repo);
+            const layers = m.manifest.layers || [];
+            const size = layers.reduce((s, l) => s + (l.size || 0), 0);
+            // 上传时间：尝试从 config blob 的 created 字段；否则未知
+            let uploadTime = '未知';
+            try {
+              const cfg = m.manifest.config;
+              if (cfg && cfg.digest) {
+                // HEAD config blob 先拿大小，再 GET 读 created（可选，这里先跳过 GET 以减少请求）
+                // created 需要下载 config JSON，这里先不额外请求，保持简洁
+              }
+            } catch (e) {
+              // ignore
+            }
+            allImages.value.push({
+              project,
+              image,
+              tag,
+              digest: m.digest || `sha256:unknown`,
+              size,
+              uploadTime,
+              name: repo,
+              ref: `${repo}:${tag}`,
+            });
+          } catch (e) {
+            // 单个 tag 获取失败跳过
+          }
+        }
+      } catch (e) {
+        // 单个仓库获取失败跳过
+      }
+    }
+  } catch (err) {
+    errorMsg.value = err?.message || String(err);
+  } finally {
+    loading.value = false;
+    loaded.value = true;
+  }
+}
+
+function applyFilters() {
+  // 仅改变 computed 过滤，无需重新加载
+}
+
+function resetFilters() {
+  filterRepo.value = '';
+  filterImage.value = '';
+  filterTag.value = '';
+}
+
+// ===== 选中详情 =====
+async function selectImage(img) {
+  selectedImage.value = img;
+  manifest.value = null;
+  errorMsg.value = '';
+  loading.value = true;
+  try {
+    const client = new OciClient({
+      baseUrl: baseUrl.value,
+      auth: buildAuth(),
+      abortSignal: new AbortController().signal,
+    });
+    const m = await client.getManifest(img.name, img.tag);
+    manifest.value = m.manifest;
+    // 获取 config -> 构建信息
+    configInfo.value = null;
+    configLoading.value = true;
+    try {
+      const cfgDigest = m.manifest.config?.digest;
+      if (cfgDigest) {
+        const cfg = await client.getConfig(img.name, cfgDigest);
+        configInfo.value = cfg;
+      }
+    } catch (e) {
+      // config 获取失败不阻塞，显示已有信息
+    } finally {
+      configLoading.value = false;
+    }
+  } catch (err) {
+    errorMsg.value = err?.message || String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+// ===== 修改 Tag（复制 manifest 到新 Tag）=====
+function openEditTag(img) {
+  editTagImg.value = img;
+  newTag.value = img.tag;
+  showEditTag.value = true;
+}
+
+async function doEditTag() {
+  const img = editTagImg.value;
+  if (!newTag.value || newTag.value === img.tag) {
+    showEditTag.value = false;
+    return;
+  }
+  showEditTag.value = false;
+  errorMsg.value = '';
+  loading.value = true;
+  try {
+    const client = new OciClient({
+      baseUrl: baseUrl.value,
+      auth: buildAuth(),
+      abortSignal: new AbortController().signal,
+    });
+    await client.copyManifest(img.name, img.tag, newTag.value);
+    // 追加新 Tag 行（project/image 不变，tag 变新 Tag，size/digest 同原行）
+    allImages.value.push({
+      ...img,
+      tag: newTag.value,
+      ref: `${img.name}:${newTag.value}`,
+    });
+    errorMsg.value = `已新增 Tag ${newTag.value}`;
+  } catch (err) {
+    errorMsg.value = err?.message || String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+// ===== 删除 Tag =====
+function openDeleteTag(img) {
+  delTagImg.value = img;
+  delTagRef.value = img.ref;
+  showDeleteTag.value = true;
+}
+
+async function doDeleteTag() {
+  const img = delTagImg.value;
+  showDeleteTag.value = false;
+  errorMsg.value = '';
+  loading.value = true;
+  try {
+    const client = new OciClient({
+      baseUrl: baseUrl.value,
+      auth: buildAuth(),
+      abortSignal: new AbortController().signal,
+    });
+    await client.deleteManifest(img.name, img.tag);
+    allImages.value = allImages.value.filter((x) => x.ref !== img.ref);
+    if (selectedImage.value && selectedImage.value.ref === img.ref) selectedImage.value = null;
+    manifest.value = null;
+    errorMsg.value = `已删除 Tag ${img.tag}`;
+  } catch (err) {
+    errorMsg.value = err?.message || String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+// ===== 删除镜像 =====
+function confirmDelete(img) {
+  delRef.value = img.ref;
+  selectedImage.value = img; // 记录待删对象
+  showDeleteConfirm.value = true;
+}
+
+async function doDelete() {
+  showDeleteConfirm.value = false;
+  errorMsg.value = '';
+  loading.value = true;
+  const img = selectedImage.value;
+  try {
+    const client = new OciClient({
+      baseUrl: baseUrl.value,
+      auth: buildAuth(),
+      abortSignal: new AbortController().signal,
+    });
+    await client.deleteManifest(img.name, img.tag);
+    // 从列表移除
+    allImages.value = allImages.value.filter((x) => x.ref !== img.ref);
+    if (selectedImage.value && selectedImage.value.ref === img.ref) selectedImage.value = null;
+    manifest.value = null;
+    configInfo.value = null;
+    errorMsg.value = `已删除 ${delRef.value}`;
+  } catch (err) {
+    errorMsg.value = err?.message || String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+</script>
+
+<style scoped>
+/* 复用上传页设计语言 */
+.iu { max-width: 1100px; margin: 0 auto; padding: 8px; }
+.iu-card {
+  background: #fff; border: 1px solid #e5e8ee; border-radius: 12px;
+  box-shadow: 0 2px 12px rgba(0,0,0,0.04); overflow: hidden;
+  font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", Arial, sans-serif;
+}
+.iu-head {
+  padding: 16px 20px; border-bottom: 1px solid #eef1f5;
+  background: linear-gradient(180deg,#fafbfc,#fff);
+}
+.iu-title { display: flex; align-items: center; gap: 12px; }
+.iu-title-ic { font-size: 28px; }
+.iu-title-txt { font-size: 18px; font-weight: 700; color: #1f2933; }
+.iu-title-sub { font-size: 12px; color: #8b95a5; margin-top: 2px; }
+
+.iu-body { padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; }
+.iu-field { display: flex; flex-direction: column; gap: 6px; }
+.iu-label { font-size: 13px; font-weight: 600; color: #425062; }
+.iu-input {
+  width: 100%; box-sizing: border-box; padding: 8px 10px;
+  border: 1px solid #d8dee8; border-radius: 8px; font-size: 14px;
+  background: #fff; color: #1f2933;
+}
+.iu-input:focus { outline: none; border-color: #2d7ff9; box-shadow: 0 0 0 3px rgba(45,127,249,0.12); }
+.iu-sub { font-size: 13px; }
+
+.iu-row2 { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.iu-row3 { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.iu-field-tag { flex: 0 0 auto; }
+
+.iu-btn {
+  padding: 8px 14px; background: #2d7ff9; color: #fff; border: none; border-radius: 8px;
+  font-size: 14px; font-weight: 600; cursor: pointer; transition: background .15s;
+}
+.iu-btn:hover:not(:disabled) { background: #1e6fe0; }
+.iu-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.iu-btn-sm { padding: 6px 12px; font-size: 13px; }
+.iu-btn-outline {
+  background: #fff; border: 1px solid #d8dee8; color: #425062;
+}
+.iu-btn-outline:hover:not(:disabled) { border-color: #2d7ff9; color: #2d7ff9; }
+.iu-btn-danger { background: #ef4444; }
+.iu-btn-danger:hover:not(:disabled) { background: #dc2626; }
+
+/* 筛选提示 */
+.iu-filter-hint { font-size: 12px; color: #8b95a5; margin-top: 6px; }
+
+/* 表格 */
+.iu-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.iu-table th {
+  text-align: left; padding: 10px 12px; border-bottom: 1px solid #eef1f5;
+  color: #8b95a5; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em;
+}
+.iu-table td { padding: 10px 12px; border-bottom: 1px solid #f0f2f5; color: #1f2933; }
+.iu-table-row { cursor: pointer; transition: background .15s; }
+.iu-table-row:hover { background: #f5f9ff; }
+.iu-table-cell { vertical-align: top; }
+.iu-table-repo { font-weight: 600; color: #2d7ff9; }
+.iu-table-tag { font-weight: 600; color: #1f2933; }
+.iu-table-digest { font-family: "SF Mono", Consolas, monospace; font-size: 11px; color: #6b7280; }
+
+.iu-table-compact td { padding: 6px 10px; font-size: 12px; }
+
+/* 空状态 */
+.iu-empty { color: #8b95a5; font-size: 13px; padding: 20px; text-align: center; }
+
+/* 详情面板 */
+.iu-detail { margin-top: 16px; border: 1px solid #eef1f5; border-radius: 10px; overflow: hidden; background: #fafbfc; }
+.iu-detail-header {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 12px 16px; border-bottom: 1px solid #eef1f5;
+}
+.iu-detail-title { font-size: 15px; font-weight: 700; color: #1f2933; }
+.iu-detail-sub { font-size: 12px; color: #8b95a5; font-family: "SF Mono", Consolas, monospace; }
+.iu-detail-actions { display: flex; gap: 8px; }
+
+/* Manifest 详情 */
+.iu-manifest { display: flex; flex-direction: column; gap: 14px; margin-top: 12px; }
+.iu-manifest-section { border: 1px solid #eef1f5; border-radius: 10px; overflow: hidden; }
+.iu-section-title {
+  padding: 10px 14px; background: #f0f2f5; border-bottom: 1px solid #eef1f5;
+  font-size: 13px; font-weight: 700; color: #425062; display: flex; align-items: center; gap: 8px;
+}
+.iu-json {
+  margin: 0; padding: 14px; background: #f8fafc; font-family: "SF Mono", Consolas, monospace;
+  font-size: 12px; color: #1f2933; overflow-x: auto; white-space: pre-wrap; word-break: break-all;
+}
+
+/* 结果提示 */
+.iu-result { margin-top: 8px; padding: 10px 14px; border-radius: 10px; font-size: 14px; line-height: 1.6; word-break: break-all; }
+.iu-error { background: #fdecec; border: 1px solid #f2caca; color: #c53030; }
+
+/* 删除确认弹窗 */
+.iu-modal { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+  background: rgba(0,0,0,0.45); z-index: 50; backdrop-filter: blur(2px); }
+.iu-modal-content {
+  background: #fff; border-radius: 12px; box-shadow: 0 10px 40px rgba(0,0,0,0.2);
+  width: min(460px, 90vw); padding: 24px; animation: fadeIn .2s ease;
+}
+@keyframes fadeIn { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
+.iu-modal-title { font-size: 16px; font-weight: 700; color: #1f2933; margin-bottom: 10px; }
+.iu-modal-body { color: #425062; line-height: 1.6; margin-bottom: 20px; }
+.iu-modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
+
+/* 加载占位 */
+.iu-detail-url {
+  font-size: 12px; color: #6b7280; margin-top: 4px; font-family: 'SF Mono', Consolas, monospace; word-break: break-all;
+}
+.iu-view-loading { opacity: 0.6; pointer-events: none; }
+</style>
