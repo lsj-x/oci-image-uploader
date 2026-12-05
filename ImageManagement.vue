@@ -78,6 +78,7 @@
               <th>项目名</th>
               <th>镜像名</th>
               <th>Tag</th>
+              <th>架构</th>
               <th>Digest</th>
               <th>大小</th>
               <th>上传时间</th>
@@ -89,6 +90,7 @@
               <td class="iu-table-cell"><span class="iu-table-repo">{{ img.project }}</span></td>
               <td class="iu-table-cell">{{ img.image }}</td>
               <td class="iu-table-cell"><span class="iu-table-tag">{{ img.tag }}</span></td>
+              <td class="iu-table-cell"><span class="iu-table-arch">{{ img.platforms }}</span></td>
               <td class="iu-table-cell">
                 <span class="iu-table-digest">{{ img.digest.slice(7, 19) }}…</span>
               </td>
@@ -115,6 +117,31 @@
               <button class="iu-btn iu-btn-sm iu-btn-outline" @click="selectedImage = null">← 返回列表</button>
               <button class="iu-btn iu-btn-sm iu-btn-danger" @click="confirmDelete(selectedImage)">🗑️ 删除此镜像</button>
             </div>
+          </div>
+
+          <!-- 多架构变体 -->
+          <div v-if="selectedImage?.isIndex && variants.length" class="iu-manifest-section">
+            <div class="iu-section-title">🏗️ 多架构变体 ({{ variants.length }})</div>
+            <table class="iu-table iu-table-compact">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>架构/OS</th>
+                  <th>Variant</th>
+                  <th>Digest</th>
+                  <th>Size</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(v, i) in variants" :key="i" class="iu-table-row" @click="selectVariant(v)">
+                  <td class="iu-table-cell iu-table-num">{{ i + 1 }}</td>
+                  <td class="iu-table-cell">{{ (v.platform?.architecture || '?') }}/{{ (v.platform?.os || '?') }}</td>
+                  <td class="iu-table-cell">{{ v.platform?.variant || '—' }}</td>
+                  <td class="iu-table-cell"><span class="iu-table-digest">{{ v.digest.slice(7, 19) }}…</span></td>
+                  <td class="iu-table-cell">{{ formatBytes(v.size) }}</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
 
           <!-- 构建信息 -->
@@ -256,6 +283,7 @@ const selectedImage = ref(null);
 const manifest = ref(null);
 const configInfo = ref(null); // 构建信息 (config JSON)
 const configLoading = ref(false);
+const variants = ref([]); // 多架构 index 的变体列表
 
 // 删除确认
 const showDeleteConfirm = ref(false);
@@ -356,20 +384,51 @@ async function loadAll() {
         for (const tag of tags) {
           try {
             const m = await client.getManifest(repo, tag);
+            const manifestData = m.manifest;
             const { project, image } = splitName(repo);
-            const layers = m.manifest.layers || [];
-            const size = layers.reduce((s, l) => s + (l.size || 0), 0);
-            // 上传时间：尝试从 config blob 的 created 字段；否则未知
+
+            // 判断是否是 OCI image index（多架构）
+            const mediaType = manifestData.mediaType || '';
+            const isIndex = mediaType.includes('index');
+
+            let size = 0;
+            let platforms = [];
             let uploadTime = '未知';
-            try {
-              const cfg = m.manifest.config;
-              if (cfg && cfg.digest) {
-                // HEAD config blob 先拿大小，再 GET 读 created（可选，这里先跳过 GET 以减少请求）
-                // created 需要下载 config JSON，这里先不额外请求，保持简洁
+
+            if (isIndex) {
+              // 多架构 index：manifests 数组，每个带 platform + digest
+              const variants = manifestData.manifests || [];
+              platforms = variants.map(v => {
+                const p = v.platform || {};
+                return `${p.architecture || '?'}/${p.os || '?'}${p.variant ? '/' + p.variant : ''}`;
+              });
+              size = variants.reduce((s, v) => s + (v.size || 0), 0);
+              // 取第一个子 manifest 的 config created 作为上传时间
+              if (variants.length > 0) {
+                try {
+                  const firstDigest = variants[0].digest;
+                  const sub = await client.getManifest(repo, firstDigest);
+                  const cfgDigest = sub.manifest.config?.digest;
+                  if (cfgDigest) {
+                    const cfg = await client.getConfig(repo, cfgDigest);
+                    if (cfg.created) uploadTime = cfg.created;
+                  }
+                } catch (e) {}
               }
-            } catch (e) {
-              // ignore
+            } else {
+              // 单 manifest
+              const layers = manifestData.layers || [];
+              size = layers.reduce((s, l) => s + (l.size || 0), 0);
+              const cfgDigest = manifestData.config?.digest;
+              if (cfgDigest) {
+                try {
+                  const cfg = await client.getConfig(repo, cfgDigest);
+                  if (cfg.created) uploadTime = cfg.created;
+                  platforms = [`${cfg.architecture || '?'}/${cfg.os || '?'}`];
+                } catch (e) {}
+              }
             }
+
             allImages.value.push({
               project,
               image,
@@ -379,6 +438,8 @@ async function loadAll() {
               uploadTime,
               name: repo,
               ref: `${repo}:${tag}`,
+              isIndex,
+              platforms: platforms.join(', '),
             });
           } catch (e) {
             // 单个 tag 获取失败跳过
@@ -420,19 +481,59 @@ async function selectImage(img) {
     });
     const m = await client.getManifest(img.name, img.tag);
     manifest.value = m.manifest;
-    // 获取 config -> 构建信息
+    variants.value = [];
     configInfo.value = null;
     configLoading.value = true;
-    try {
+    const isIdx = m.manifest.mediaType && m.manifest.mediaType.includes('index');
+    if (isIdx) {
+      // 多架构 index：manifests 数组，每个带 platform + digest
+      variants.value = m.manifest.manifests || [];
+      // 取第一个子 manifest 的 config 作为构建信息
+      if (variants.value.length > 0) {
+        try {
+          const firstDigest = variants.value[0].digest;
+          const sub = await client.getManifest(img.name, firstDigest);
+          const cfgDigest = sub.manifest.config?.digest;
+          if (cfgDigest) {
+            const cfg = await client.getConfig(img.name, cfgDigest);
+            configInfo.value = cfg;
+          }
+        } catch (e) {}
+      }
+    } else {
+      // 单 manifest：直接读 config
       const cfgDigest = m.manifest.config?.digest;
       if (cfgDigest) {
-        const cfg = await client.getConfig(img.name, cfgDigest);
-        configInfo.value = cfg;
+        try {
+          const cfg = await client.getConfig(img.name, cfgDigest);
+          configInfo.value = cfg;
+        } catch (e) {}
       }
-    } catch (e) {
-      // config 获取失败不阻塞，显示已有信息
-    } finally {
-      configLoading.value = false;
+    }
+    configLoading.value = false;
+  } catch (err) {
+    errorMsg.value = err?.message || String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function selectVariant(v) {
+  manifest.value = null;
+  configInfo.value = null;
+  loading.value = true;
+  try {
+    const client = new OciClient({
+      baseUrl: baseUrl.value,
+      auth: buildAuth(),
+      abortSignal: new AbortController().signal,
+    });
+    const m = await client.getManifest(selectedImage.value.name, v.digest);
+    manifest.value = m.manifest;
+    const cfgDigest = m.manifest.config?.digest;
+    if (cfgDigest) {
+      const cfg = await client.getConfig(selectedImage.value.name, cfgDigest);
+      configInfo.value = cfg;
     }
   } catch (err) {
     errorMsg.value = err?.message || String(err);
@@ -603,6 +704,7 @@ async function doDelete() {
 .iu-table-repo { font-weight: 600; color: #2d7ff9; }
 .iu-table-tag { font-weight: 600; color: #1f2933; }
 .iu-table-digest { font-family: "SF Mono", Consolas, monospace; font-size: 11px; color: #6b7280; }
+.iu-table-arch { font-family: "SF Mono", Consolas, monospace; font-size: 11px; color: #6b7280; }
 
 .iu-table-compact td { padding: 6px 10px; font-size: 12px; }
 
