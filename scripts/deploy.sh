@@ -185,7 +185,7 @@ deploy_k8s() {
   log_info "部署完成！"
   log_info "命名空间: ${NAMESPACE}"
   log_info "前端镜像: ${FINAL_TAG}"
-  log_info "zot 镜像: ghcr.io/project-zot/zot-server:latest"
+  log_info "zot 镜像: ghcr.io/project-zot/zot:latest"
   log_info ""
   log_info "默认鉴权（Basic）:"
   log_info "  用户名: ${ZOT_USER}"

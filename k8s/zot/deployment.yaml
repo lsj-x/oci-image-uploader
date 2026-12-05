@@ -17,7 +17,7 @@ spec:
     spec:
       containers:
         - name: zot
-          image: ghcr.io/project-zot/zot-server:latest
+          image: ghcr.io/project-zot/zot:latest
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 5000
