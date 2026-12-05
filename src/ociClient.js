@@ -15,13 +15,26 @@
 // Larger layers stream straight to the registry (no cache) to keep memory low.
 const LAYER_BUFFER_LIMIT = 5 * 1024 * 1024 * 1024;
 
+// .tar.gz 流式路径流水线: 原始层 <= 此大小的 docker 层缓冲进内存, 交给 Worker 池并行压缩;
+// 更大的层维持串行流式 (边压边传, 内存有界)。
+const PIPELINE_BUFFER_LIMIT = 512 * 1024 * 1024;
+// 流水线在途上限 (按原始层大小计): 限制峰值内存
+// (worker 内 raw+compressed + 待传压缩 blob, 实际峰值约 2 倍该值)。
+const PIPELINE_MAX_INFLIGHT_BYTES = 1024 * 1024 * 1024;
+
+// ---------- 全库复用: digest -> 源 repo 表 (会话级缓存) ----------
+// 扫全库代价高 (请求数 = repo 数 + tag 数), 结果缓存到模块级:
+// 同一页面会话内, 第一次勾选"全库复用"的上传执行扫描, 之后的上传直接复用。
+let _digestRepoMap = null;        // Map<digest, repo>
+let _digestRepoMapPromise = null; // single-flight: 并发调用共享同一次扫描
+
 export class OciClient {
   /**
    * @param {string} baseUrl - registry base, e.g. http://host:8080/v2
    * @param {string} [token] - bearer token (legacy; use `auth` for new code)
    * @param {{type?:'basic'|'bearer', user?:string, pass?:string, token?:string}} [auth] - auth config
    */
-  constructor({ baseUrl, token = '', auth = {}, chunkSize = 4 * 1024 * 1024, maxRetries = 3, parallelism = 1, compressWorkers, uploadConcurrency, abortSignal = null } = {}) {
+  constructor({ baseUrl, token = '', auth = {}, chunkSize = 4 * 1024 * 1024, maxRetries = 3, parallelism = 1, compressWorkers, uploadConcurrency, abortSignal = null, fullLibReuse = false } = {}) {
     if (!baseUrl) throw new Error('baseUrl is required');
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     // Normalize auth: prefer `auth` object, fall back to legacy `token` (bearer).
@@ -50,6 +63,7 @@ export class OciClient {
     this.uploadConcurrency = Math.max(1, (uploadConcurrency | 0) || this.parallelism);
     this._blobCache = new Map();
     this._mountMissCache = new Set(); // 会话级: "repo|digest" 探测过且失败的 mount 候选, 不重复发请求
+    this.fullLibReuse = !!fullLibReuse; // 全库复用: 扫全库建 digest->repo 表, 跨镜像名复用层
     this._workers = null;       // lazy worker pool (multi-core compression)
     this._workerQueue = [];      // pending jobs when all workers busy
     this._workerCount = 0;
@@ -301,6 +315,16 @@ export class OciClient {
    */
   async uploadImage(file, { project, image, tag = 'latest', mountFrom }, onProgress = () => {}) {
     const uploadStartTs = Date.now();
+    // 全库复用: 先建"层 digest -> 源 repo"表 (会话级缓存, 只扫一次)。
+    // 扫描失败 (如 registry 不支持 _catalog) -> 降级为无全库复用, 不阻塞上传。
+    if (this.fullLibReuse) {
+      onProgress({ layerIndex: 0, totalLayers: 0, layerBytes: 0, totalBytes: 0, phase: 'libscan' });
+      try {
+        await this._ensureDigestRepoMap((p) => onProgress({ layerIndex: 0, totalLayers: 0, layerBytes: 0, totalBytes: 0, phase: 'libscan', libScan: p }));
+      } catch (err) {
+        console.warn('[fullLibReuse] 全库扫描失败, 降级为无全库复用:', err?.message || err);
+      }
+    }
     // Resolve cross-repo mount candidates ONCE: same image-name repos across all
     // namespaces (auto, from _catalog) + user-specified repos. Downstream only
     // ever sees a plain array.
@@ -493,10 +517,30 @@ export class OciClient {
     await this._ensureBlob(name, configDigest, configBytes);
 
     // ---- pass 2: stream each layer as it appears in the tar ----
+    // 流水线: 小 docker 原始层 (<= PIPELINE_BUFFER_LIMIT) 缓冲进内存 -> Worker 池并行压缩
+    // (compressWorkers 核) -> 并行上传 (uploadConcurrency); 大层 / OCI 层 (已知 digest)
+    // 维持串行流式路径 (先 HEAD/mount 检查, 再流式, 内存有界)。
     const layerStates = new Array(plan.layers.length).fill(null);
     const entryToIndex = new Map();
     plan.layers.forEach((l, i) => entryToIndex.set(l.entryName, i));
     const doneByEntry = new Map();
+
+    // 在途控制: 按原始层大小限总字节 (峰值内存有界), 上传阶段再受 uploadConcurrency 限制
+    const uploadSem = new _Semaphore(this.uploadConcurrency);
+    const pipelineJobs = new Map(); // entryName -> { p, size, done } (不删条目, post-walk 要遍历收集结果)
+    let inFlightBytes = 0;
+    // 在途内存 (供 UI 显示): 压缩中层的原始字节 (worker 内) + 上传中层的压缩 blob (主线程)。
+    // performance.memory 不计 ArrayBuffer backing store, 必须靠这里补上。
+    let memInflight = 0;
+    // 进度回调包装: 注入当前在途内存
+    const onProgressMem = (p) => onProgress({ ...p, memInflight });
+    const waitSlot = async (size) => {
+      while (inFlightBytes + size > PIPELINE_MAX_INFLIGHT_BYTES) {
+        const pending = [...pipelineJobs.values()].filter((j) => !j.done);
+        if (pending.length === 0) break;
+        await Promise.race(pending.map((j) => j.p));
+      }
+    };
 
     const stream = file.stream().pipeThrough(new DecompressionStream('gzip'));
     await this._walkTarStream(stream, async ({ name: entryName, size, data }) => {
@@ -507,17 +551,71 @@ export class OciClient {
       // size = 原始层大小: 压缩阶段 UI 可用 bytes/size 估算层内进度
       // startedAt: UI 用它实时走秒显示层耗时
       layerStates[idx] = { digest: '', status: 'compressing', bytes: 0, size, startedAt: layerStartTs };
-      onProgress({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'compressing', layerStates });
+      onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'compressing', layerStates });
+
+      // 流水线路径: 小 docker 原始层 -> 缓冲 -> 后台 job (Worker 压缩 + 并行上传)
+      // 注意: 层本身已是 gzip (1f 8b) 时不能进流水线 (会二次压缩), 走串行 as-is 路径
+      const head = size >= 2 ? await data.peek(2) : new Uint8Array(0);
+      const alreadyGzip = head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b;
+      if (layer.kind === 'docker' && !alreadyGzip && size <= PIPELINE_BUFFER_LIMIT) {
+        await waitSlot(size);
+        const raw = await data.takeBuffer(size);
+        const jobP = (async () => {
+          let held = size; memInflight += size; // 原始字节 (transfer 给 worker 后仍算本 tab 内存)
+          try {
+            const { blob, digest, size: csize } = await this._gzipAndDigestBuffer(raw, (sent) => {
+              layerStates[idx] = { ...(layerStates[idx] || {}), status: 'compressing', bytes: sent };
+              onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase: 'compressing', layerStates });
+            });
+            held = csize; memInflight += csize - size; // 原始字节释放, 压缩 blob 接管
+            layerStates[idx] = { ...(layerStates[idx] || {}), status: 'uploading', bytes: 0, size: csize };
+            onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'uploading', layerStates });
+            const st = await uploadSem.run(() => this._ensureBlobChunked(
+              name, digest, blob, csize,
+              'application/vnd.oci.image.layer.v1.tar+gzip',
+              (sent) => {
+                layerStates[idx] = { ...(layerStates[idx] || {}), status: 'uploading', bytes: sent };
+                onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase: 'uploading', layerStates });
+              },
+              mountFrom,
+            ));
+            const elapsedMs = Date.now() - layerStartTs;
+            layerStates[idx] = { digest, status: st === 'mounted' ? 'mounted' : (st === 'exists' ? 'skipped' : 'done'), bytes: csize, size: csize, elapsedMs, startedAt: layerStartTs };
+            onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: csize, totalBytes, phase: 'uploaded', layerStates });
+            return { digest, size: csize, mounted: st === 'mounted' };
+          } catch (err) {
+            layerStates[idx] = { ...(layerStates[idx] || {}), status: 'failed', error: err?.message || String(err) };
+            onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'failed', layerStates });
+            throw err;
+          } finally {
+            memInflight -= held;
+          }
+        })();
+        jobP.catch(() => {}); // walk 提前中止 (abort) 时避免 unhandled rejection
+        const job = { size, done: false };
+        job.p = jobP.finally(() => { job.done = true; inFlightBytes -= size; });
+        job.p.catch(() => {}); // 同上: finally 派生 promise 也要有 handler
+        pipelineJobs.set(entryName, job);
+        inFlightBytes += size;
+        return true;
+      }
+
+      // 串行路径: 大 docker 层 / OCI 层 (已知 digest, 先 HEAD/mount 检查再流式)
       const desc = await this._streamLayerToRegistry(name, layer, data, size, (sent, phase) => {
         layerStates[idx] = { ...(layerStates[idx] || {}), status: phase, bytes: sent };
-        onProgress({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase, layerStates });
+        onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase, layerStates });
       }, mountFrom);
       const elapsedMs = Date.now() - layerStartTs;
       layerStates[idx] = { digest: desc.digest, status: desc.mounted ? 'mounted' : 'done', bytes: desc.size, size: desc.size, elapsedMs, startedAt: layerStartTs };
-      onProgress({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: desc.size, totalBytes, phase: 'uploaded', layerStates });
+      onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: desc.size, totalBytes, phase: 'uploaded', layerStates });
       doneByEntry.set(entryName, desc);
       return true;
     });
+
+    // 等全部流水线 job 完成 (job 失败在此 reject, 中止上传)
+    for (const [entryName, job] of pipelineJobs) {
+      doneByEntry.set(entryName, await job.p);
+    }
 
     const layers = plan.layers.map((l) => {
       const d = doneByEntry.get(l.entryName);
@@ -924,6 +1022,82 @@ export class OciClient {
     return [...set];
   }
 
+  /** 全库扫描: _catalog -> 每 repo tags/list -> 每 tag manifests -> 收集层 digest。
+   *  返回 Map<digest, repo> (每个 digest 记一个拥有它的 repo, mount 时任一即可)。
+   *  manifest list (多架构) 展开子 manifest; 单个 tag 失败跳过, 仅 catalog 失败致命。
+   *  请求数 = 1 + repo 数 + tag 数 (+ 多架构子 manifest), 大库耗时数分钟。 */
+  async _scanDigestMap(onProgress = () => {}) {
+    const cat = await this.listRepositories();
+    const repos = cat?.repositories || [];
+    const map = new Map();
+    // pass 1: 所有 repo 的 tag 列表
+    const repoTags = new Array(repos.length).fill(null);
+    let tagsTotal = 0;
+    await this._mapPool(repos, 8, async (repo, i) => {
+      try {
+        const t = await this.listTags(repo);
+        repoTags[i] = t?.tags || [];
+        tagsTotal += repoTags[i].length;
+      } catch { /* 列不出 tags 的 repo 跳过 */ }
+    });
+    // pass 2: 所有 tag 的 manifest, 收集层 digest
+    let tagsDone = 0;
+    await this._mapPool(repos, 8, async (repo, i) => {
+      const tags = repoTags[i];
+      if (!tags) return;
+      for (const tag of tags) {
+        try {
+          const { manifest } = await this.getManifest(repo, tag);
+          this._collectManifestLayers(manifest, repo, map);
+          if (Array.isArray(manifest.manifests)) {
+            // manifest list (多架构) -> 拉子 manifest
+            await this._mapPool(manifest.manifests, 8, async (sub) => {
+              try {
+                const { manifest: subM } = await this.getManifest(repo, sub.digest);
+                this._collectManifestLayers(subM, repo, map);
+              } catch { /* 跳过 */ }
+            });
+          }
+        } catch { /* 单个 tag 失败跳过 */ }
+        tagsDone++;
+        if (tagsDone % 20 === 0 || tagsDone === tagsTotal) onProgress({ repos: repos.length, tagsDone, tagsTotal });
+      }
+    });
+    return map;
+  }
+
+  _collectManifestLayers(manifest, repo, map) {
+    for (const l of manifest?.layers || []) {
+      if (l?.digest && !map.has(l.digest)) map.set(l.digest, repo);
+    }
+  }
+
+  /** 通用并发池: 最多 concurrency 个 fn(item, i) 并行跑完 items。 */
+  async _mapPool(items, concurrency, fn) {
+    const n = items.length;
+    if (!n) return;
+    let next = 0;
+    const workers = Array.from({ length: Math.min(concurrency, n) }, async () => {
+      while (true) {
+        const i = next++;
+        if (i >= n) return;
+        await fn(items[i], i);
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  /** 取全库 digest->repo 表 (会话级缓存, single-flight)。 */
+  async _ensureDigestRepoMap(onProgress) {
+    if (_digestRepoMap) return _digestRepoMap;
+    if (!_digestRepoMapPromise) {
+      _digestRepoMapPromise = this._scanDigestMap(onProgress)
+        .then((map) => { _digestRepoMap = map; return map; })
+        .catch((err) => { _digestRepoMapPromise = null; throw err; });
+    }
+    return _digestRepoMapPromise;
+  }
+
   /** Cross-repo blob mount (zero transfer):
    *  POST /v2/<name>/blobs/uploads/?mount=<digest>&from=<repo>
    *  201 = mounted, done. 202 = mount failed but the registry opened a normal
@@ -933,6 +1107,11 @@ export class OciClient {
    *  in parallel, so one layer costs ~one round-trip regardless of candidate count. */
   async _tryMountBlob(name, digest, fromRepos) {
     const candidates = (fromRepos || []).filter((f) => f && f !== name);
+    // 全库复用: digest->repo 表里有这层 -> 把所在源 repo 加进候选 (跨镜像名复用)
+    if (this.fullLibReuse && _digestRepoMap) {
+      const from = _digestRepoMap.get(digest);
+      if (from && from !== name && !candidates.includes(from)) candidates.push(from);
+    }
     if (!candidates.length) return false;
     if (candidates.length <= 3) return this._tryMountBlobSeq(name, digest, candidates);
     return this._tryMountBlobParallel(name, digest, candidates);
@@ -1254,9 +1433,11 @@ export class OciClient {
       "self.onmessage = async function(e){",
       "  const { id, chunks } = e.data;",
       "  try {",
-      "    // chunks: 主线程分块读的多块 ArrayBuffer, Worker 内拼接再压缩",
-      "    const total = chunks.reduce((a,c)=>a+c.byteLength,0); const raw=new Uint8Array(total); let o=0;",
-      "    for(const c of chunks){ const u=new Uint8Array(c); raw.set(u,o); o+=u.byteLength; }",
+      "    // chunks: 主线程分块读的多块 ArrayBuffer, Worker 内拼接再压缩 (单块直接用, 免拷贝)",
+      "    let raw;",
+      "    if(chunks.length===1){ raw=new Uint8Array(chunks[0]); }",
+      "    else { const total=chunks.reduce((a,c)=>a+c.byteLength,0); raw=new Uint8Array(total); let o=0;",
+      "      for(const c of chunks){ const u=new Uint8Array(c); raw.set(u,o); o+=u.byteLength; } }",
       "    const cs = new CompressionStream('gzip');",
       "    const wr = cs.writable.getWriter(); wr.write(raw.buffer); wr.close();",
       "    const rd = cs.readable.getReader(); const out=[]; let r;",
@@ -1291,6 +1472,14 @@ export class OciClient {
     if (typeof Worker === 'undefined' || typeof crypto === 'undefined' || !crypto.subtle) return Promise.resolve(null);
     this._ensureWorkers();
     const buf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength); // detached
+    return this._poolGzipBuffer(buf);
+  }
+
+  /** 同 _poolGzipAndDigest, 但 buf 已是独立 ArrayBuffer (直接 transfer, 免主线程拷贝)。
+   *  流水线路径用: 层字节刚缓冲出来就 transfer 给 Worker。 */
+  _poolGzipBuffer(buf) {
+    if (typeof Worker === 'undefined' || typeof crypto === 'undefined' || !crypto.subtle) return Promise.resolve(null);
+    this._ensureWorkers();
     return new Promise((resolve) => {
       const job = { chunks: [buf], transfer: [buf], resolve };
       this._workerQueue.push(job);
@@ -1358,6 +1547,39 @@ export class OciClient {
     return { digest, size: total, blob };
   }
 
+  /** 流水线路径: 原始层已在内存 (ArrayBuffer), 交 Worker 池并行压缩 (compressWorkers 核)。
+   *  返回 {blob, digest, size}; Worker 不可用时回退主线程单线程压缩。 */
+  async _gzipAndDigestBuffer(raw, onBytes) {
+    if (this.compressWorkers > 1 && typeof Worker !== 'undefined' && typeof crypto !== 'undefined' && crypto.subtle) {
+      const res = await this._poolGzipBuffer(raw);
+      if (res && res.compressed) {
+        const blob = new Blob([res.compressed]);
+        if (onBytes) onBytes(blob.size);
+        return { blob, digest: res.digest, size: blob.size };
+      }
+    }
+    // 回退: 主线程单线程压缩
+    const cs = new CompressionStream('gzip');
+    const writer = cs.writable.getWriter();
+    writer.write(new Uint8Array(raw));
+    writer.close();
+    const reader = cs.readable.getReader();
+    const hasher = new Sha256();
+    const parts = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      hasher.update(value);
+      parts.push(value);
+      total += value.byteLength;
+      if (onBytes) onBytes(total);
+    }
+    const digest = `sha256:${hasher.hex()}`;
+    const blob = new Blob(parts, { type: 'application/octet-stream' });
+    return { blob, digest, size: total };
+  }
+
   // ---------- crypto helpers ----------
 
   async _sha256Hex(arrayBufferOrUint8) {
@@ -1391,6 +1613,28 @@ export class OciClient {
  * Buffered reader over a decompressed byte stream. Supports exact reads, peeking
  * and chunked iteration while keeping memory bounded to the stream's own chunks.
  */
+/** 简单并发限制器: 最多 limit 个 fn() 并行, 其余排队。 */
+class _Semaphore {
+  constructor(limit) {
+    this.limit = Math.max(1, limit | 0);
+    this.active = 0;
+    this.queue = [];
+  }
+  async run(fn) {
+    if (this.active >= this.limit) {
+      await new Promise((r) => this.queue.push(r));
+    }
+    this.active++;
+    try {
+      return await fn();
+    } finally {
+      this.active--;
+      const next = this.queue.shift();
+      if (next) next();
+    }
+  }
+}
+
 class _ByteStream {
   constructor(stream, abortSignal = null) {
     this.reader = stream.getReader();
@@ -1486,6 +1730,19 @@ class _ByteStream {
       this._drop(take);
       remaining -= take;
     }
+  }
+
+  /** 读满 n 字节到独立 ArrayBuffer (流水线缓冲小层用; 必须拷贝,
+   *  不能返回 chunk 的 subarray —— postMessage transfer 会 detach 整个底层 buffer)。 */
+  async takeBuffer(n) {
+    if (!(await this._ensure(n))) {
+      throw new Error(`Unexpected EOF: need ${n} bytes, got ${this.length}`);
+    }
+    const v = this._view(n);
+    this._drop(n);
+    const out = new Uint8Array(n);
+    out.set(v);
+    return out.buffer;
   }
 }
 

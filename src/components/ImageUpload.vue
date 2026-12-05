@@ -82,6 +82,11 @@
           <label class="iu-label">跨仓库复用（可选）</label>
           <input v-model.trim="mountFrom" type="text" placeholder="testproj/base, testproj/common" :disabled="uploading" class="iu-input" />
           <div class="iu-sub-label">默认自动搜索所有项目里同名镜像的 repo（mount 零传输复用）；可在此额外指定 repo（逗号分隔）</div>
+          <label class="iu-check">
+            <input type="checkbox" v-model="fullLibReuse" :disabled="uploading" />
+            <span>全库复用（跨不同镜像名复用层）</span>
+          </label>
+          <div class="iu-sub-label">勾选后先扫全库建"层 digest → 源 repo"表（请求数 = repo 数 + tag 数，大库约数分钟），会话内缓存；共享层零传输复用</div>
         </div>
 
         <div class="iu-field">
@@ -139,27 +144,30 @@
           </div>
           <div class="iu-bar"><div class="iu-bar-fill" :style="{ width: percent + '%' }"></div></div>
           <div class="iu-progress-info">
-            <div>已传 {{ formatBytes(uploadedBytes) }} / 共 {{ progress.totalLayers }} 层 · 已用 {{ elapsedText }}</div>
+            <div v-if="progress.phase === 'libscan'">扫描全库<template v-if="progress.libScan"> · tags {{ progress.libScan.tagsDone }}/{{ progress.libScan.tagsTotal }}</template></div>
+            <div v-else>已传 {{ formatBytes(uploadedBytes) }} / 共 {{ progress.totalLayers }} 层 · 已用 {{ elapsedText }}<template v-if="memText"> · 内存 {{ memText }}</template></div>
             <div v-if="speedText">速率 {{ speedText }} · {{ etaText }}</div>
           </div>
-          <!-- docker push 式: 每层一行独立进度条 (digest 前缀 + 进度条 + 百分比/速率) -->
+          <!-- docker push 式: 每层一行 (digest + 状态 + 文本进度条), 最多 10 行, 超出右侧滚动 -->
           <div v-if="progress.layerStates && progress.layerStates.length" class="iu-layerlist">
             <div v-for="(ls, i) in progress.layerStates" :key="i" class="iu-layer-row" :class="ls && ('ls-' + ls.status)">
               <span class="iu-layer-idx">{{ i + 1 }}</span>
               <span class="iu-layer-digest" :title="ls && ls.digest ? ls.digest : ''">
-                <template v-if="ls && ls.digest">{{ ls.digest.slice(7, 19) }}…</template>
-                <template v-else>layer {{ i + 1 }}</template>
+                <template v-if="ls && ls.digest">{{ ls.digest.slice(7, 19) }}</template>
+                <template v-else>· · ·</template>
               </span>
-              <div class="iu-layer-bar"><div class="iu-layer-bar-fill" :style="{ width: layerPct(ls) + '%' }"></div></div>
+              <span class="iu-layer-status">
+                <template v-if="!ls">Waiting</template>
+                <template v-else-if="ls.status === 'compressing'">Preparing</template>
+                <template v-else-if="ls.status === 'uploading'">Pushing {{ textBar(ls) }} {{ fmtBytesShort(ls.bytes || 0) }}/{{ fmtBytesShort(ls.size || 0) }}</template>
+                <template v-else-if="ls.status === 'done'">Pushed</template>
+                <template v-else-if="ls.status === 'mounted' || ls.status === 'skipped'">Layer already exists</template>
+                <template v-else-if="ls.status === 'retrying'">Retrying</template>
+                <template v-else-if="ls.status === 'failed'">Error</template>
+              </span>
               <span class="iu-layer-pct">
-                <template v-if="ls && ls.status === 'done'">✔ 完成<template v-if="ls.elapsedMs != null"> · {{ fmtMs(ls.elapsedMs) }}</template></template>
-                <template v-else-if="ls && ls.status === 'skipped'">⊘ 已存在</template>
-                <template v-else-if="ls && ls.status === 'mounted'">⚡ 已复用(mount)<template v-if="ls.elapsedMs != null"> · {{ fmtMs(ls.elapsedMs) }}</template></template>
-                <template v-else-if="ls && ls.status === 'compressing'">⚙ 压缩中…<template v-if="ls.startedAt"> · {{ layerElapsedText(ls) }}</template></template>
+                <template v-if="ls && (ls.status === 'done' || ls.status === 'mounted' || ls.status === 'skipped')">✔ 完成<template v-if="ls.elapsedMs != null"> · {{ fmtMs(ls.elapsedMs) }}</template></template>
                 <template v-else-if="ls && ls.status === 'failed'">✕ 失败</template>
-                <template v-else-if="ls && ls.status === 'retrying'">↻ 重试中…</template>
-                <template v-else-if="ls && ls.size">{{ layerPct(ls) }}% ({{ formatBytes(ls.bytes||0) }}/{{ formatBytes(ls.size) }})<template v-if="ls.startedAt"> · {{ layerElapsedText(ls) }}</template></template>
-                <template v-else>…</template>
               </span>
             </div>
           </div>
@@ -198,6 +206,7 @@ const image = ref('');
 const tag = ref('latest');
 const mountFrom = ref(''); // 跨仓库复用候选 repo（逗号分隔）
 const mountFromList = computed(() => mountFrom.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean));
+const fullLibReuse = ref(false); // 全库复用: 扫全库, 跨不同镜像名复用层
 const token = ref('');
 const authType = ref('none'); // none | basic | bearer
 const compressWorkers = ref(2); // 压缩核数 (gzip+sha 并行) 默认 2c
@@ -218,11 +227,13 @@ const progress = reactive({
   totalBytes: 0,
   phase: '',
   layerStates: [],
+  libScan: null, // 全库扫描进度 {repos, tagsDone, tagsTotal}
+  memInflight: 0, // 在途内存字节 (客户端统计: 压缩中原始层 + 上传中压缩 blob)
 });
 
 // 速率 + ETA 状态（模块级, 不受 reset）
 let startTs = 0; // 上传开始时间
-const speedSamples = []; // {t, pct} 用于算速率
+const speedSamples = []; // {t, bytes} 滑窗样本, 算最近 15s 实际网络速率
 
 // 每 100ms tick 一次的响应式时钟: 驱动"已用/层耗时"实时走秒显示
 // (显示精度 0.1s, 100ms tick 让小数位平滑递增而不是每秒跳 1.0s)
@@ -245,7 +256,9 @@ let layerFracHw = [];
 function layerFrac(ls) {
   if (!ls) return 0;
   if (ls.status === 'done' || ls.status === 'mounted' || ls.status === 'skipped') return 1;
-  if (ls.size > 0) return Math.min(1, (ls.bytes || 0) / ls.size);
+  // 只有"上传中"才按 已发字节/层大小 计进度; 压缩中/待处理 = 0 (还没发网络,
+  // 否则并行压缩会让进度领先于实际网络传输, ETA 失真)
+  if (ls.status === 'uploading' && ls.size > 0) return Math.min(1, (ls.bytes || 0) / ls.size);
   return 0;
 }
 const percent = computed(() => {
@@ -265,26 +278,44 @@ const percent = computed(() => {
   return Math.min(99, Math.floor((done / total) * 100));
 });
 
-// 已传总字节 (各层: 完成层算 size, 进行中算 bytes)
+// 已传总字节 (实际网络字节): 完成层算 size, 进行中只算 "uploading" 的 bytes。
+// 压缩中的 bytes 是已生成的压缩字节, 还没发网络, 不能计入 (否则"已传"/速率虚高)。
 const uploadedBytes = computed(() => {
   let sum = 0;
   for (const ls of progress.layerStates || []) {
     if (!ls) continue;
     if (ls.status === 'done' || ls.status === 'mounted' || ls.status === 'skipped') sum += ls.size || 0;
-    else sum += ls.bytes || 0;
+    else if (ls.status === 'uploading') sum += ls.bytes || 0;
   }
   return sum;
 });
 
-// 预计剩余时间 (ETA): 基于已耗时 + 当前百分比推算
+// 最近 30s 实际网络速率 (bytes/s): (时间, 累计已发字节) 样本滑窗。
+// 窗口取 30s: 进度事件稀疏 (每 4MB 块一次, 慢网络下 3~8s 一个), 15s 窗口常不足 2 个样本。
+// nowTs 每 100ms tick 驱动重算; 窗口不足 2s / 传输量 <512KB 时返回 0 (避免冷启动算出离谱 ETA)。
+const recentSpeed = computed(() => {
+  const now = nowTs.value;
+  while (speedSamples.length && now - speedSamples[0].t > 30000) speedSamples.shift();
+  if (speedSamples.length < 2) return 0;
+  const first = speedSamples[0];
+  const last = speedSamples[speedSamples.length - 1];
+  const dt = (last.t - first.t) / 1000;
+  const db = last.bytes - first.bytes;
+  if (dt < 2 || db < 512 * 1024) return 0;
+  return db / dt;
+});
+
+// 预计剩余时间 (ETA): 剩余字节 ÷ 最近实际速率。
+// 旧公式从起点线性外推 (elapsed × (100-pct)/pct), 压缩/上传重叠时失真
+// (压缩进度被算成传输进度, ETA 会乐观到离谱)。
 const etaText = computed(() => {
   if (!progress.phase || progress.phase === 'manifest') return '';
   if (percent.value >= 100) return '完成中...';
-  const elapsed = (nowTs.value - startTs) / 1000; // 秒 (nowTs 每秒 tick, 驱动重算)
-  if (percent.value < 1) return '计算中...';
-  const remaining = elapsed * (100 - percent.value) / percent.value;
-  if (!isFinite(remaining) || remaining <= 0) return '';
-  return '预计还需 ' + fmtDuration(remaining);
+  const speed = recentSpeed.value;
+  if (speed <= 0) return '计算中...';
+  const remaining = Math.max(0, progress.totalBytes - uploadedBytes.value);
+  if (remaining <= 0) return '即将完成...';
+  return '预计还需 ' + fmtDuration(remaining / speed);
 });
 
 // 已用时间: 上传中实时走秒 (nowTs 每秒 tick), 完成后冻结为最终总耗时
@@ -294,21 +325,40 @@ const elapsedText = computed(() => {
   return fmtMs(Math.max(0, nowTs.value - startTs)); // 实时
 });
 
-// 单层耗时: 完成层用最终 elapsedMs (冻结), 进行中用 nowTs - startedAt (实时走秒)
-function layerElapsedText(ls) {
-  if (!ls) return '';
-  if (ls.elapsedMs != null) return fmtMs(ls.elapsedMs);
-  if (ls.startedAt) return fmtMs(Math.max(0, nowTs.value - ls.startedAt));
-  return '';
+// docker push 式文本进度条: [=====>                    ]
+function textBar(ls) {
+  const W = 24;
+  const p = ls && ls.size ? Math.min(1, (ls.bytes || 0) / ls.size) : 0;
+  if (p >= 1) return '[' + '='.repeat(W) + ']';
+  const filled = Math.floor(p * W);
+  return '[' + '='.repeat(filled) + '>' + ' '.repeat(W - filled - 1) + ']';
 }
 
-// 当前速率 (已传总字节 / 已耗时)
+// 紧凑字节 (无空格, 1 位小数): 150.8MB
+function fmtBytesShort(n) {
+  if (!n || n <= 0) return '0B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i += 1; }
+  return n.toFixed(i === 0 ? 0 : 1) + units[i];
+}
+
+// 当前速率: 最近 15s 实际网络速率 (与 ETA 同源)
 const speedText = computed(() => {
   if (!progress.phase || startTs === 0) return '';
-  const elapsed = (nowTs.value - startTs) / 1000;
-  const sent = uploadedBytes.value;
-  if (elapsed < 0.3 || sent <= 0) return '';
-  return formatBytes(sent / elapsed) + '/s';
+  const speed = recentSpeed.value;
+  if (speed <= 0) return '';
+  return formatBytes(speed) + '/s';
+});
+
+// 内存占用 (近似): 页面 JS 堆 + 在途层字节 (客户端统计)。
+// 注意: performance.memory 不计 ArrayBuffer backing store (层字节/压缩 blob 都不在 JS 堆里),
+// 所以必须加上客户端上报的 memInflight 才接近上传实际占用的内存。
+const memText = computed(() => {
+  const heap = (typeof performance !== 'undefined' && performance.memory) ? performance.memory.usedJSHeapSize : 0;
+  const total = heap + (progress.memInflight || 0);
+  if (total <= 0) return '';
+  return formatBytes(total);
 });
 
 function fmtDuration(sec) {
@@ -328,6 +378,7 @@ function fmtMs(ms) {
 
 // phase 中文映射
 const phaseMap = {
+  libscan: '扫描全库（建层复用表）',
   scanning: '解析包结构',
   config: '上传配置',
   compressing: '压缩层',
@@ -423,14 +474,6 @@ function formatBytes(bytes) {
   }
   return `${n.toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
 }
-// docker push 式每层百分比
-function layerPct(ls) {
-  if (!ls) return 0;
-  if (ls.status === 'done' || ls.status === 'skipped' || ls.status === 'mounted') return 100;
-  if (ls.status === 'failed') return 0;
-  if (ls.size > 0) return Math.min(100, Math.floor(((ls.bytes || 0) / ls.size) * 100));
-  return 0; // pending / 压缩中(size 未知)
-}
 
 // 重置进度
 function resetProgress() {
@@ -440,7 +483,10 @@ function resetProgress() {
   progress.totalBytes = 0;
   progress.phase = '';
   progress.layerStates = [];
+  progress.libScan = null;
+  progress.memInflight = 0;
   layerFracHw = [];
+  speedSamples.length = 0;
   totalElapsed.value = 0;
 }
 
@@ -507,6 +553,7 @@ async function handleUpload() {
       token: authType.value === 'bearer' ? (token.value || undefined) : undefined,
       compressWorkers: compressWorkers.value || 1,
       uploadConcurrency: uploadConcurrency.value || 1,
+      fullLibReuse: fullLibReuse.value,
       abortSignal: abortCtrl.signal,
     });
 
@@ -520,7 +567,12 @@ async function handleUpload() {
         progress.totalBytes = p.totalBytes ?? 0;
         progress.phase = p.phase || '';
         if (p.layerStates) progress.layerStates = p.layerStates.slice();
+        if (p.libScan) progress.libScan = p.libScan;
+        if (p.memInflight != null) progress.memInflight = p.memInflight;
         if (p.elapsedMs != null) totalElapsed.value = p.elapsedMs;
+        // ETA 速率样本: (时间, 累计实际已发字节); 窗口裁剪在 recentSpeed 里做
+        speedSamples.push({ t: Date.now(), bytes: uploadedBytes.value });
+        if (speedSamples.length > 5000) speedSamples.splice(0, speedSamples.length - 5000);
       },
     );
 
@@ -564,6 +616,8 @@ async function handleUpload() {
 .iu-body { padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; }
 .iu-field { display: flex; flex-direction: column; gap: 6px; }
 .iu-label { font-size: 13px; font-weight: 600; color: #425062; }
+.iu-check { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: #425062; cursor: pointer; margin-top: 4px; }
+.iu-check input { cursor: pointer; }
 .iu-sub-label { font-size: 12px; color: #8b95a5; margin-bottom: 4px; }
 .iu-input {
   width: 100%; box-sizing: border-box; padding: 8px 10px;
@@ -642,21 +696,22 @@ async function handleUpload() {
 .iu-error { background: #fdecec; border: 1px solid #f2caca; color: #c53030; }
 .iu-digest { font-family: "SF Mono", Consolas, monospace; font-size: 12px; margin-top: 4px; color: #425062; }
 .iu-elapsed { color: #8b95a5; font-size: 12px; font-weight: 400; }
-/* docker push 式: 每层一行独立进度条 */
-.iu-layerlist { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; max-height: 240px; overflow-y: auto; }
+/* docker push 式: 每层一行 (digest + 状态 + 文本进度条), 最多 10 行, 超出右侧滚动 */
+.iu-layerlist { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; max-height: 254px; overflow-y: auto; padding-right: 4px; }
 .iu-layer-row {
-  display: grid; grid-template-columns: 24px 120px 1fr 130px;
-  align-items: center; gap: 8px; font-size: 12px;
+  display: grid; grid-template-columns: 20px 88px 1fr 96px;
+  align-items: center; gap: 8px; font-size: 12px; line-height: 20px;
 }
 .iu-layer-idx { font-weight: 700; color: #8b95a5; text-align: right; }
 .iu-layer-digest { font-family: "SF Mono",Consolas,monospace; color: #425062; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.iu-layer-bar { height: 8px; background: #eef1f5; border-radius: 4px; overflow: hidden; }
-.iu-layer-bar-fill { height: 100%; background: linear-gradient(90deg,#2d7ff9,#4a90e2); transition: width .15s ease; border-radius: 4px; }
-.iu-layer-row.ls-done .iu-layer-bar-fill { background: #35734f; }
-.iu-layer-row.ls-mounted .iu-layer-bar-fill { background: #6b46c1; }
-.iu-layer-row.ls-failed .iu-layer-bar-fill { background: #c53030; }
-.iu-layer-row.ls-retrying .iu-layer-bar-fill { background: #b57515; }
-.iu-layer-pct { color: #6b7280; font-size: 11px; text-align: right; }
+.iu-layer-status { font-family: "SF Mono",Consolas,monospace; font-size: 11px; color: #425062; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.iu-layer-row.ls-uploading .iu-layer-status { color: #2d7ff9; }
+.iu-layer-row.ls-compressing .iu-layer-status { color: #8b95a5; }
+.iu-layer-row.ls-done .iu-layer-status { color: #35734f; }
+.iu-layer-row.ls-mounted .iu-layer-status { color: #6b46c1; }
+.iu-layer-row.ls-failed .iu-layer-status { color: #c53030; }
+.iu-layer-row.ls-retrying .iu-layer-status { color: #b57515; }
+.iu-layer-pct { color: #6b7280; font-size: 11px; text-align: right; white-space: nowrap; }
 .iu-layer-row.ls-done .iu-layer-pct { color: #35734f; font-weight: 600; }
 .iu-layer-row.ls-mounted .iu-layer-pct { color: #6b46c1; font-weight: 600; }
 .iu-layer-row.ls-failed .iu-layer-pct { color: #c53030; }
