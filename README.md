@@ -18,14 +18,69 @@ npm run build    # 产出 dist/
 ```
 
 ## 使用
-1. 选择 `.tar`（docker save / ctr export / OCI layout）
+1. 选择 `.tar`（docker save / ctr export / nerdctl save / OCI layout）
 2. 填项目名、镜像名、Tag、鉴权（匿名 / Basic / Bearer）
 3. 调整压缩核数与上传并行度，查看预估时间
 4. 点击“开始上传”，查看每层进度与速率/ETA
 
 ## 文件说明
 - `ImageUpload.vue`：上传页面、预览卡片、每层进度条、输入校验、中断处理
+- `ImageManagement.vue`：镜像管理页面（列表、筛选、详情、改 Tag、删 Tag、删镜像）
 - `ociClient.js`：纯前端 OCI 客户端（tar 解析、Web Worker 多核压缩、流式分块上传、digest 校验、断点续传）
+
+## 部署（一键）
+
+### 方式一：Docker（单机/开发测试）
+
+```bash
+# 默认端口 8080
+./deploy.sh docker
+
+# 自定义端口
+./deploy.sh docker --port 9090
+
+# 指定镜像标签
+./deploy.sh docker --tag my-registry/oci-image-uploader:v1.0
+
+# 构建并运行后，访问：http://localhost:8080/
+```
+
+或者使用 Docker Compose：
+
+```bash
+docker compose up -d
+# 访问：http://localhost:8080/
+```
+
+### 方式二：Kubernetes（生产/测试集群）
+
+```bash
+# 默认部署到 default 命名空间
+./deploy.sh k8s
+
+# 自定义命名空间和镜像
+./deploy.sh k8s --namespace prod --tag registry.example.com/oci-image-uploader:v1.0
+
+# 访问方式：
+#   NodePort: http://<节点IP>:30080/
+#   或者端口转发: kubectl port-forward -n default svc/oci-image-uploader 8080:80
+```
+
+K8s 资源文件位于 `k8s/` 目录：
+- `namespace.yaml`：命名空间
+- `deployment.yaml`：Deployment（含健康检查、资源限制）
+- `service.yaml`：NodePort 服务（默认 30080）
+- `ingress.yaml`：Ingress（可选，需自行修改域名）
+
+### 构建产物
+
+本项目为纯前端静态应用，构建后只需任意 Web 服务器（Nginx、Caddy 等）托管 `dist/` 目录即可：
+
+```bash
+npm install
+npm run build   # 产出 dist/
+# 将 dist/ 内容部署到 Web 服务器根目录
+```
 
 ## License
 MIT

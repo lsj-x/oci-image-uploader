@@ -1,0 +1,43 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oci-image-uploader
+  namespace: oci-image-uploader
+  labels:
+    app: oci-image-uploader
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: oci-image-uploader
+  template:
+    metadata:
+      labels:
+        app: oci-image-uploader
+    spec:
+      containers:
+        - name: oci-image-uploader
+          image: oci-image-uploader:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 80
+              name: http
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            initialDelaySeconds: 3
+            periodSeconds: 10

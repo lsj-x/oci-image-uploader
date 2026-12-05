@@ -1,0 +1,22 @@
+version: "3.8"
+
+services:
+  oci-image-uploader:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: oci-image-uploader:latest
+    container_name: oci-image-uploader
+    ports:
+      - "${PORT:-8080}:80"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:80/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+    # 如需改为自定义 registry 地址，可在运行时通过环境变量或
+    # 挂载自定义 nginx.conf 覆盖；默认使用相对路径 /v2，随页面
+    # 主机/端口自动适配。
