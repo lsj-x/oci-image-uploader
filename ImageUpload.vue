@@ -35,7 +35,7 @@
               <template v-else>
                 <div class="iu-file-ic">⬆️</div>
                 <div class="iu-file-name">点击选择 .tar 文件</div>
-                <div class="iu-file-size">docker save / ctr export</div>
+                <div class="iu-file-size">docker save · nerdctl save · ctr export</div>
               </template>
             </div>
           </div>
