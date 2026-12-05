@@ -94,6 +94,7 @@
               <td class="iu-table-cell">{{ img.uploadTime || '未知' }}</td>
               <td class="iu-table-cell">
                 <div class="iu-table-actions">
+                  <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openAddTag(img)">➕ 新增 Tag</button>
                   <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openEditTag(img)">✏️ 改 Tag</button>
                   <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openDeleteTag(img)">🏷️ 删 Tag</button>
                   <button class="iu-btn iu-btn-sm iu-btn-danger" @click.stop="confirmDelete(img)">🗑️ 删镜像</button>
@@ -205,6 +206,22 @@
             </div>
           </div>
         </div>
+        <!-- 新增 Tag 弹窗 -->
+        <div v-if="showAddTag" class="iu-modal">
+          <div class="iu-modal-content">
+            <div class="iu-modal-title">➕ 新增 Tag</div>
+            <div class="iu-modal-body">
+              为 <b>{{ addTagImg.ref }}</b> 新增一个 Tag（复制 manifest，原 Tag 保留）：
+              <div style="margin-top:10px;">
+                <input v-model="addTag" type="text" placeholder="新 Tag" class="iu-input" />
+              </div>
+            </div>
+            <div class="iu-modal-actions">
+              <button class="iu-btn iu-btn-sm iu-btn-outline" @click="showAddTag = false">取消</button>
+              <button class="iu-btn iu-btn-sm" @click="doAddTag">确认新增</button>
+            </div>
+          </div>
+        </div>
         <!-- 修改 Tag 弹窗 -->
         <div v-if="showEditTag" class="iu-modal">
           <div class="iu-modal-content">
@@ -288,6 +305,10 @@ const variants = ref([]); // 多架构 index 的变体列表
 // 删除确认
 const showDeleteConfirm = ref(false);
 const delRef = ref('');
+// 新增 Tag 弹窗
+const showAddTag = ref(false);
+const addTagImg = ref(null);
+const addTag = ref('');
 // 修改 Tag 弹窗
 const showEditTag = ref(false);
 const editTagImg = ref(null);
@@ -545,6 +566,46 @@ async function selectVariant(v) {
       configInfo.value = cfg;
     }
   } catch (err) {
+    errorMsg.value = err?.message || String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+// ===== 新增 Tag（复制 manifest 到新 Tag, 原 Tag 保留）=====
+function openAddTag(img) {
+  addTagImg.value = img;
+  addTag.value = '';
+  showAddTag.value = true;
+}
+
+async function doAddTag() {
+  const img = addTagImg.value;
+  const t = addTag.value.trim();
+  if (!t || t === img.tag) {
+    showAddTag.value = false;
+    return;
+  }
+  showAddTag.value = false;
+  errorMsg.value = '';
+  successMsg.value = '';
+  loading.value = true;
+  try {
+    const client = new OciClient({
+      baseUrl: baseUrl.value,
+      auth: buildAuth(),
+      abortSignal: new AbortController().signal,
+    });
+    await client.copyManifest(img.name, img.tag, t);
+    // 追加新 Tag 行（project/image 不变，tag 变新 Tag，size/digest 同原行）
+    allImages.value.push({
+      ...img,
+      tag: t,
+      ref: `${img.name}:${t}`,
+    });
+    successMsg.value = `已为 ${img.ref} 新增 Tag ${t}`;
+  } catch (err) {
+    successMsg.value = '';
     errorMsg.value = err?.message || String(err);
   } finally {
     loading.value = false;
