@@ -15,7 +15,29 @@
       <!-- 基本信息区：Registry 地址 + 鉴权 -->
       <div class="iu-body">
         <div class="iu-field">
-          <label class="iu-label">筛选（项目名 / 镜像名 / Tag，可组合）</label>
+          <label class="iu-label">Registry 地址</label>
+          <input v-model.trim="baseUrl" type="text" placeholder="http://host:port/v2" class="iu-input" />
+        </div>
+
+        <div class="iu-field">
+          <label class="iu-label">鉴权</label>
+          <select v-model="authType" class="iu-input iu-sub">
+            <option value="none">匿名（不填）</option>
+            <option value="basic">账号密码（Basic）</option>
+            <option value="bearer">Bearer Token</option>
+          </select>
+          <template v-if="authType === 'basic'">
+            <input v-model.trim="username" type="text" placeholder="用户名（如 admin）" class="iu-input iu-sub" />
+            <input v-model="password" type="password" placeholder="密码" class="iu-input" />
+          </template>
+          <template v-if="authType === 'bearer'">
+            <input v-model.trim="token" type="password" placeholder="Bearer token" class="iu-input" />
+          </template>
+        </div>
+
+        <div class="iu-scan-card">
+          <div class="iu-field">
+            <label class="iu-label">筛选（项目名 / 镜像名 / Tag，可组合）</label>
           <div class="iu-row3">
             <div style="flex: 1;">
               <input v-model.trim="filterRepo" type="text" placeholder="项目名（模糊）" class="iu-input" />
@@ -34,6 +56,7 @@
           <div class="iu-filter-hint">
             匹配 {{ filteredImages.length }} / {{ allImages.length }} 条镜像
           </div>
+          </div>
         </div>
 
         <!-- 错误提示 -->
@@ -43,7 +66,8 @@
         <div v-if="filteredImages.length === 0 && !loading && loaded" class="iu-empty">
           暂无匹配的镜像
         </div>
-        <table v-if="filteredImages.length > 0" class="iu-table">
+        <div v-if="filteredImages.length > 0" class="iu-table-card">
+          <table class="iu-table">
           <thead>
             <tr>
               <th>项目名</th>
@@ -68,13 +92,16 @@
               <td class="iu-table-cell">{{ formatBytes(img.size) }}</td>
               <td class="iu-table-cell">{{ img.uploadTime || '未知' }}</td>
               <td class="iu-table-cell">
-                <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openEditTag(img)">✏️ 改 Tag</button>
-                <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openDeleteTag(img)">🏷️ 删 Tag</button>
-                <button class="iu-btn iu-btn-sm iu-btn-danger" @click.stop="confirmDelete(img)">🗑️ 删镜像</button>
+                <div class="iu-table-actions">
+                  <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openEditTag(img)">✏️ 改 Tag</button>
+                  <button class="iu-btn iu-btn-sm iu-btn-outline" @click.stop="openDeleteTag(img)">🏷️ 删 Tag</button>
+                  <button class="iu-btn iu-btn-sm iu-btn-danger" @click.stop="confirmDelete(img)">🗑️ 删镜像</button>
+                </div>
               </td>
             </tr>
           </tbody>
         </table>
+        </div>
 
         <!-- 选中后的详情面板 -->
         <div v-if="selectedImage" class="iu-detail">
@@ -729,4 +756,26 @@ async function doDelete() {
   font-size: 12px; color: #6b7280; margin-top: 4px; font-family: 'SF Mono', Consolas, monospace; word-break: break-all;
 }
 .iu-view-loading { opacity: 0.6; pointer-events: none; }
+
+/* 美化：筛选卡片 */
+.iu-scan-card {
+  background: #f8fafc; border: 1px solid #eef1f5; border-radius: 10px;
+  padding: 14px 16px; margin-bottom: 12px;
+}
+/* 美化：表格卡片 */
+.iu-table-card {
+  background: #fff; border: 1px solid #eef1f5; border-radius: 10px;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.04); overflow: hidden; margin-top: 8px;
+}
+.iu-table-card .iu-table th {
+  background: #f5f7fa; color: #8b95a5; font-weight: 700; font-size: 11px;
+  text-transform: uppercase; letter-spacing: 0.06em; padding: 10px 12px; border-bottom: none;
+}
+.iu-table-card .iu-table td {
+  border-bottom: 1px solid #f0f2f5; padding: 10px 12px;
+}
+.iu-table-card .iu-table-row:hover { background: #fbfdff; }
+.iu-table-actions {
+  display: flex; gap: 6px;
+}
 </style>
