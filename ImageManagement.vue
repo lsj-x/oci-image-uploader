@@ -14,27 +14,6 @@
 
       <!-- 基本信息区：Registry 地址 + 鉴权 -->
       <div class="iu-body">
-        <div class="iu-field">
-          <label class="iu-label">Registry 地址</label>
-          <input v-model.trim="baseUrl" type="text" placeholder="http://host:port/v2" class="iu-input" />
-        </div>
-
-        <div class="iu-field">
-          <label class="iu-label">鉴权</label>
-          <select v-model="authType" class="iu-input iu-sub">
-            <option value="none">匿名（不填）</option>
-            <option value="basic">账号密码（Basic）</option>
-            <option value="bearer">Bearer Token</option>
-          </select>
-          <template v-if="authType === 'basic'">
-            <input v-model.trim="username" type="text" placeholder="用户名（如 admin）" class="iu-input iu-sub" />
-            <input v-model="password" type="password" placeholder="密码" class="iu-input" />
-          </template>
-          <template v-if="authType === 'bearer'">
-            <input v-model.trim="token" type="password" placeholder="Bearer token" class="iu-input" />
-          </template>
-        </div>
-
         <div class="iu-scan-card">
           <div class="iu-field">
             <label class="iu-label">筛选（项目名 / 镜像名 / Tag，可组合）</label>
