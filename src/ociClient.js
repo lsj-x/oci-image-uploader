@@ -578,7 +578,8 @@ export class OciClient {
               onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase: 'compressing', layerStates });
             });
             held = csize; memInflight += csize - size; // 原始字节释放, 压缩 blob 接管
-            layerStates[idx] = { ...(layerStates[idx] || {}), status: 'uploading', bytes: 0, size: csize };
+            // digest 压缩完即已知, 上传中也要显示 (不再等 Pushed 才出现)
+            layerStates[idx] = { ...(layerStates[idx] || {}), digest, status: 'uploading', bytes: 0, size: csize };
             onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'uploading', layerStates });
             const st = await uploadSem.run(() => this._ensureBlobChunked(
               name, digest, blob, csize,
@@ -615,7 +616,9 @@ export class OciClient {
 
       // 串行路径: 大 docker 层 / OCI 层 (已知 digest, 先 HEAD/mount 检查再流式)
       const desc = await this._streamLayerToRegistry(name, layer, data, size, (sent, phase) => {
-        layerStates[idx] = { ...(layerStates[idx] || {}), status: phase, bytes: sent };
+        const prev = layerStates[idx] || {};
+        // OCI 层 digest 在 manifest 里已知, 上传中即可显示; docker 大层压缩完才可知
+        layerStates[idx] = { ...prev, digest: layer.kind === 'oci' ? layer.digest : (prev.digest || ''), status: phase, bytes: sent };
         onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase, layerStates });
       }, mountFrom);
       const elapsedMs = Date.now() - layerStartTs;
