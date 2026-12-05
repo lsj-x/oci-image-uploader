@@ -4,7 +4,11 @@
       <!-- 头部 -->
       <div class="iu-head">
         <div class="iu-title">
-          <span class="iu-title-ic">🖼️</span>
+          <svg class="iu-title-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="24" height="24">
+  <rect x="3" y="3" w="18" h="18" rx="2" ry="2"/>
+  <circle cx="8.5" cy="8.5" r="1.5"/>
+  <polyline points="21 15 16 10 5 21"/>
+</svg>
           <div>
             <div class="iu-title-txt">镜像管理</div>
             <div class="iu-title-sub">浏览仓库 · 按项目/镜像/Tag 筛选 · 查看详情 · 删除</div>

@@ -4,13 +4,13 @@
       <!-- 头部 -->
       <div class="iu-head">
         <div class="iu-title">
-          <svg class="iu-title-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg class="iu-title-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="24" height="24">
   <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
   <polyline points="17 8 12 3 7 8"/>
   <line x1="12" x2="12" y1="3" y2="15"/>
 </svg>
           <div>
-            <div class="iu-title-txt">Docker 镜像上传</div>
+            <div class="iu-title-txt">镜像上传</div>
             <div class="iu-title-sub">浏览器直接传 OCI · 流式压缩 · 多核并行</div>
           </div>
         </div>
