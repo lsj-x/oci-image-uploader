@@ -1426,7 +1426,26 @@ export class OciClient {
     if (await this._tryMountBlob(name, digest, mountFrom)) return 'mounted';
     let location = await this._initiateUpload(name);
     // 单块 PATCH 传完整 blob 后，PUT 不再带 body（避免重复上传导致 416）
-    location = await this._patchChunk(location, bytes, 0, bytes.byteLength, 0);
+    let err = null;
+    let ok = false;
+    for (let attempt = 1; attempt <= this.maxRetries; attempt++) {
+      try {
+        location = await this._patchChunk(location, bytes, 0, bytes.byteLength, 0);
+        ok = true;
+        break;
+      } catch (e) {
+        err = e;
+        if (e?.name === 'AbortError') throw e; // 用户主动中止，立即传播
+        if (e?.status === 416) {
+          // 416: upload session 已失效 -> 重建 session 后重试同一块
+          location = await this._initiateUpload(name);
+          continue;
+        }
+        if (attempt === this.maxRetries) break;
+        await this._sleep(300 * attempt);
+      }
+    }
+    if (!ok) throw new Error(`PATCH chunk failed after ${this.maxRetries} retries: ${err?.message || err}`);
     await this._putUpload(location, digest, null, contentType);
     return 'uploaded';
   }
@@ -1446,7 +1465,16 @@ export class OciClient {
       const end = Math.min(offset + this.chunkSize, size);
       // Blob.slice / TypedArray.subarray 均惰性视图, 无拷贝; ArrayBuffer 包一层视图再 subarray
       const chunk = (blob instanceof Blob) ? blob.slice(offset, end) : new Uint8Array(blob).subarray(offset, end);
-      location = await this._patchChunkWithRetry(location, chunk, offset, end, size);
+      try {
+        location = await this._patchChunkWithRetry(location, chunk, offset, end, size);
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err; // 用户主动中止，立即传播
+        if (err?.status !== 416) throw err;
+        // 416: upload session 已失效 -> 重建 session 后从头重传整个 blob
+        location = await this._initiateUpload(name);
+        offset = 0;
+        continue;
+      }
       offset = end;
       if (onSent) onSent(offset);
     }
@@ -1462,6 +1490,8 @@ export class OciClient {
       } catch (err) {
         lastErr = err;
         if (err?.name === 'AbortError') throw err; // 用户主动中止，立即传播，不重试
+        // 416: upload session 已失效，重试同一 session 无意义 -> 直接抛出，由调用方重建 session
+        if (err?.status === 416) throw err;
         if (attempt === this.maxRetries) break;
         await this._sleep(300 * attempt);
       }
@@ -1479,7 +1509,9 @@ export class OciClient {
     const res = await fetch(location, { method: 'PATCH', headers, body, signal: this.abortSignal });
     if (!(res.status === 202 || res.status === 201 || res.status === 204)) {
       const t = await res.text().catch(() => '');
-      throw new Error(`PATCH failed (${res.status}): ${t}`);
+      const e = new Error(`PATCH failed (${res.status}): ${t}`);
+      e.status = res.status;
+      throw e;
     }
     const next = res.headers.get('Location');
     return next ? this._resolveLocation(next) : location;
