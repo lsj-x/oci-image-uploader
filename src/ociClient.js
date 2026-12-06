@@ -10,22 +10,40 @@
 // output so it can HEAD-check / cross-repo mount-check the registry and skip
 // re-uploading existing blobs (re-upload cache). Compressed size is always
 // <= raw, so this bounds the buffered Blob.
-// 1GB (was 5GB): a single buffered layer peaked at ~512MB compressed; 5GB 允许的
-// 大层缓冲在内存紧张时会触发换页 (整层 memcpy 从 ms 退化到秒级)。更大层直接
-// 流式上传到 registry (无缓存, 但内存恒定 ~4MB)。
-const LAYER_BUFFER_LIMIT = 1 * 1024 * 1024 * 1024;
+// 2GB (was 1GB): 用户要求 — 单层 >2GB 才边解压边传 (流式, 内存恒定); <=2GB 可整层
+// 缓冲压缩后上传 (小/中层不再为省内存而牺牲并行).
+// 2GB 缓冲时峰值约 512MB (compressed) + worker 内 raw, 可控; 超过 2GB 直接流式.
+const LAYER_BUFFER_LIMIT = 2 * 1024 * 1024 * 1024;
 
 // .tar.gz 流式路径流水线: 原始层 <= 此大小的 docker 层缓冲进内存, 交给 Worker 池并行压缩;
 // 更大的层维持串行流式 (边压边传, 内存有界)。
-// 384MB (was 1GB): 实测 1GB 在途时页面实际占用 2.8GB (raw + worker 内压缩副本 +
-// 待传压缩 blob, 约 2.8 倍), 在 16GB 机 (空闲仅 ~3.4GB) 触发换页, 32MB 拷贝退化到
-// 秒级 -> 长任务爆发页面卡死。压到 384MB 使实际占用 ~1GB, 留足余量。
-const PIPELINE_BUFFER_LIMIT = 384 * 1024 * 1024;
+// 2GB (was 384MB): 用户要求 — 单层 >2GB 才走串行流式 ("边解压边传"); <=2GB 走并行缓冲
+// 压缩路径 (Worker 池并行 gzip + 并行上传). 384MB 之前为省内存把中层也流了, 牺牲了并行.
+const PIPELINE_BUFFER_LIMIT = 2 * 1024 * 1024 * 1024;
 // 流水线在途上限 (按原始层大小计): 限制峰值内存
 // (worker 内 raw+compressed + 待传压缩 blob, 实际峰值约 2.8 倍该值)。
-// 384MB 在途 ≈ 1GB 实际峰值; 对 16GB 机器留足余量避免换页。想更并行就调大 (更吃内存, 可能卡)。
-// 必须 <= PIPELINE_BUFFER_LIMIT: 否则单个大层 (> 上限) 会使 waitSlot 直接放行, 突破限制。
-const PIPELINE_MAX_INFLIGHT_BYTES = 384 * 1024 * 1024;
+// 2GB (was 384MB): 随 PIPELINE_BUFFER_LIMIT 一起提到 2GB (用户要求: <=2GB 层可缓冲并行);
+// 在途上限保持 <= PIPELINE_BUFFER_LIMIT, 避免大层绕过 waitSlot.
+// 2GB 在途 ≈ 5.6GB 实际峰值, 仅在单个/少数层进入此状态; 更大层直接流式.
+// 想更并行就调大 (更吃内存, 可能卡)。
+const PIPELINE_MAX_INFLIGHT_BYTES = 2 * 1024 * 1024 * 1024;
+
+// 宏任务让出 (yield to event loop) 且不受隐藏/被遮挡标签页的定时器钳制影响。
+// 背景: 大量分块拷贝之间需要 await 让出, 否则一次 8GB 层的拷贝会把主线程占满。
+// 但 Chrome 对隐藏/被遮挡的标签页会把 setTimeout(0) 钳制到 >=1s, 导致 23 个分块
+// 变成 23s (用户切到别的标签页上传就会这样)。MessageChannel 的 message 是普通
+// 宏任务而非定时器, 不受该钳制, 同时仍能让出事件循环给渲染/网络回调。
+const _yieldWaiters = [];
+let _yieldPort = null;
+function _yieldToEventLoop() {
+  if (typeof MessageChannel === 'undefined') return new Promise((r) => setTimeout(r, 0));
+  if (!_yieldPort) {
+    const ch = new MessageChannel();
+    ch.port1.onmessage = () => { const r = _yieldWaiters.shift(); if (r) r(); };
+    _yieldPort = ch.port2;
+  }
+  return new Promise((resolve) => { _yieldWaiters.push(resolve); _yieldPort.postMessage(0); });
+}
 
 // ---------- 全库复用: digest -> 源 repo 表 (会话级缓存) ----------
 // 扫全库代价高 (请求数 = repo 数 + tag 数), 结果缓存到模块级:
@@ -592,59 +610,94 @@ export class OciClient {
       // 注意: 层本身已是 gzip (1f 8b) 时不能进流水线 (会二次压缩), 走串行 as-is 路径
       if (isParallel) {
         await waitSlot(size);
-        // 按 32MB 分块读 (块间让出事件循环), 避免整层一次性主线程 memcpy 冻住页面
+
+        // 公共收尾: 压缩结果 -> 上传 (上传并行度受 uploadSem 限制)。
+        // held/memInflight: 原始字节 -> 压缩 blob 的内存记账 (UI 显示用)。
+        const launchUpload = (getResult, rawHeld = size) => {
+          const jobP = (async () => {
+            let held = rawHeld;
+            if (rawHeld) memInflight += rawHeld; // 原始字节 (整层缓冲路径才真正占用)
+            try {
+              const _tg0 = performance.now();
+              const { blob, digest, size: csize } = await getResult();
+              const _tg1 = performance.now();
+              if (idx < 6) console.log('[timing] layer', idx + 1, 'gzip', Math.round(_tg1 - _tg0), 'ms');
+              held = csize; memInflight += csize - rawHeld; // 原始字节释放, 压缩 blob 接管
+              // digest 压缩完即已知, 上传中也要显示 (不再等 Pushed 才出现)
+              layerStates[idx] = { ...(layerStates[idx] || {}), digest, status: 'uploading', bytes: 0, size: csize };
+              onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'uploading', layerStates });
+              const st = await uploadSem.run(() => this._ensureBlobChunked(
+                name, digest, blob, csize,
+                'application/vnd.oci.image.layer.v1.tar+gzip',
+                (sent) => {
+                  layerStates[idx] = { ...(layerStates[idx] || {}), status: 'uploading', bytes: sent };
+                  onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase: 'uploading', layerStates });
+                },
+                mountFrom,
+              ));
+              const elapsedMs = Date.now() - layerStartTs;
+              layerStates[idx] = { digest, status: this._uiLayerStatus(st), bytes: csize, size: csize, elapsedMs, startedAt: layerStartTs };
+              onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: csize, totalBytes, phase: 'uploaded', layerStates });
+              return { digest, size: csize, mounted: st === 'mounted' };
+            } catch (err) {
+              // 用户取消 (AbortError) 不刷"失败"状态: 整个上传已中止, UI 显示"已中断"
+              if (err?.name !== 'AbortError') {
+                console.error('[pipeline] layer', idx + 1, 'failed:', err);
+                layerStates[idx] = { ...(layerStates[idx] || {}), status: 'failed', error: err?.message || String(err) };
+                onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'failed', layerStates });
+              }
+              throw err;
+            } finally {
+              memInflight -= held;
+            }
+          })();
+          jobP.catch(() => {}); // walk 提前中止 (abort) 时避免 unhandled rejection
+          const job = { size, done: false };
+          job.p = jobP.finally(() => { job.done = true; inFlightBytes -= size; });
+          job.p.catch(() => {}); // 同上: finally 派生 promise 也要有 handler
+          pipelineJobs.set(entryName, job);
+          inFlightBytes += size;
+          return true;
+        };
+
+        const streamCtrl = await this._openGzipStream();
+        if (streamCtrl) {
+          // 流式路径: 边读边喂 Worker (背压), 主线程峰值只有单块 8MB, 不随层大小增长。
+          // 效果: 180MB 层不再一次性分配 180MB (避免 GC 长任务), 压缩与读取重叠。
+          const _tc0 = performance.now();
+          let fed = 0;
+          try {
+            for await (const chunk of data.take(size, 8 * 1024 * 1024)) {
+              const buf = new Uint8Array(chunk.byteLength);
+              buf.set(chunk); // 脱离底层流缓冲, 可安全 transfer 给 Worker
+              fed += buf.byteLength;
+              layerStates[idx] = { ...(layerStates[idx] || {}), status: 'compressing', bytes: fed };
+              onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: fed, totalBytes, phase: 'compressing', layerStates });
+              await streamCtrl.push(buf); // 背压: Worker 接收该块后才读下一块
+            }
+            const _tc1 = performance.now();
+            if (idx < 6) console.log('[timing] layer', idx + 1, 'feed', Math.round(_tc1 - _tc0), 'ms', Math.round(size / 1048576) + 'MB');
+          } catch (err) {
+            streamCtrl.cancel(err);
+            throw err;
+          }
+          return launchUpload(async () => {
+            const res = await streamCtrl.finish();
+            if (!res || !res.compressed) throw new Error('压缩 Worker 未返回结果');
+            const blob = new Blob([res.compressed]);
+            return { blob, digest: res.digest, size: blob.size };
+          }, 0);
+        }
+
+        // 回退 (无 Worker / 单核): 整层分块读 + 池压缩
         const _tc0 = performance.now();
         const chunks = await data.takeChunked(size);
         const _tc1 = performance.now();
         if (idx < 6) console.log('[timing] layer', idx + 1, 'takeChunked', Math.round(_tc1 - _tc0), 'ms', Math.round(size / 1048576) + 'MB');
-        const jobP = (async () => {
-          // 中止后不再启动新压缩 (worker 池已被 terminate, 防止重建后后台空跑)
-          if (this.abortSignal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
-          let held = size; memInflight += size; // 原始字节 (transfer 给 worker 后仍算本 tab 内存)
-          try {
-            const _tg0 = performance.now();
-            const { blob, digest, size: csize } = await this._gzipAndDigestChunks(chunks, (sent) => {
-              layerStates[idx] = { ...(layerStates[idx] || {}), status: 'compressing', bytes: sent };
-              onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase: 'compressing', layerStates });
-            });
-            const _tg1 = performance.now();
-            if (idx < 6) console.log('[timing] layer', idx + 1, 'gzip', Math.round(_tg1 - _tg0), 'ms');
-            held = csize; memInflight += csize - size; // 原始字节释放, 压缩 blob 接管
-            // digest 压缩完即已知, 上传中也要显示 (不再等 Pushed 才出现)
-            layerStates[idx] = { ...(layerStates[idx] || {}), digest, status: 'uploading', bytes: 0, size: csize };
-            onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'uploading', layerStates });
-            const st = await uploadSem.run(() => this._ensureBlobChunked(
-              name, digest, blob, csize,
-              'application/vnd.oci.image.layer.v1.tar+gzip',
-              (sent) => {
-                layerStates[idx] = { ...(layerStates[idx] || {}), status: 'uploading', bytes: sent };
-                onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase: 'uploading', layerStates });
-              },
-              mountFrom,
-            ));
-            const elapsedMs = Date.now() - layerStartTs;
-            layerStates[idx] = { digest, status: this._uiLayerStatus(st), bytes: csize, size: csize, elapsedMs, startedAt: layerStartTs };
-            onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: csize, totalBytes, phase: 'uploaded', layerStates });
-            return { digest, size: csize, mounted: st === 'mounted' };
-          } catch (err) {
-            // 用户取消 (AbortError) 不刷"失败"状态: 整个上传已中止, UI 显示"已中断"
-            if (err?.name !== 'AbortError') {
-              console.error('[pipeline] layer', idx + 1, 'failed:', err);
-              layerStates[idx] = { ...(layerStates[idx] || {}), status: 'failed', error: err?.message || String(err) };
-              onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'failed', layerStates });
-            }
-            throw err;
-          } finally {
-            memInflight -= held;
-          }
-        })();
-        jobP.catch(() => {}); // walk 提前中止 (abort) 时避免 unhandled rejection
-        const job = { size, done: false };
-        job.p = jobP.finally(() => { job.done = true; inFlightBytes -= size; });
-        job.p.catch(() => {}); // 同上: finally 派生 promise 也要有 handler
-        pipelineJobs.set(entryName, job);
-        inFlightBytes += size;
-        return true;
+        return launchUpload(() => this._gzipAndDigestChunks(chunks, (sent) => {
+          layerStates[idx] = { ...(layerStates[idx] || {}), status: 'compressing', bytes: sent };
+          onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase: 'compressing', layerStates });
+        }));
       }
 
       // 串行路径: 大 docker 层 / OCI 层 (已知 digest, 先 HEAD/mount 检查再流式)
@@ -1624,15 +1677,13 @@ export class OciClient {
       "self.onmessage = async function(e){",
       "  const { id, chunks } = e.data;",
       "  try {",
-      "    // chunks: 主线程分块读的多块 ArrayBuffer, Worker 内拼接再压缩 (单块直接用, 免拷贝)",
-      "    let raw;",
-      "    if(chunks.length===1){ raw=new Uint8Array(chunks[0]); }",
-      "    else { const total=chunks.reduce((a,c)=>a+c.byteLength,0); raw=new Uint8Array(total); let o=0;",
-      "      for(const c of chunks){ const u=new Uint8Array(c); raw.set(u,o); o+=u.byteLength; } }",
+      "    // chunks: 主线程分块读的多块 ArrayBuffer, 逐块写入 CompressionStream;",
+      "    // 不整层拼接 —— 拼接会额外占用一整层内存 (大层可达数百 MB), 加剧 GC/换页。",
       "    const cs = new CompressionStream('gzip');",
-      "    const wr = cs.writable.getWriter(); wr.write(raw.buffer); wr.close();",
-      "    const rd = cs.readable.getReader(); const out=[]; let r;",
-      "    while(true){ const {done,value}=await rd.read(); if(done)break; out.push(value); }",
+      "    const wr = cs.writable.getWriter(); const rd = cs.readable.getReader(); const out=[];",
+      "    const consume = (async()=>{ while(true){ const {done,value}=await rd.read(); if(done)break; out.push(value); } })();",
+      "    for(const c of chunks){ await wr.write(new Uint8Array(c)); }",
+      "    await wr.close(); await consume;",
       "    const ctotal=out.reduce((a,b)=>a+b.byteLength,0); const c=new Uint8Array(ctotal); let o2=0;",
       "    for(const x of out){ c.set(x,o2); o2+=x.byteLength; }",
       "    const h=new Uint8Array(await crypto.subtle.digest('SHA-256', c.buffer));",
@@ -1709,6 +1760,118 @@ export class OciClient {
       const id = (w._id = (w._id || 0) + 1);
       w.postMessage({ id, chunks: job.chunks }, job.transfer || []);
     }
+  }
+
+  /** 打开一个流式 gzip 控制器: 独占一个 Worker, 逐块喂入数据 (有背压)。
+   *  与整层缓冲 (_poolGzipChunks) 的区别: 主线程峰值只有单块 (8MB), 不随层大小增长,
+   *  避免大层一次分配 384MB 触发 GC 长任务。Worker 不可用/单核时返回 null 走回退路径。 */
+  async _openGzipStream() {
+    if (this.compressWorkers <= 1 || typeof Worker === 'undefined' || typeof crypto === 'undefined' || !crypto.subtle) return null;
+    if (this.abortSignal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+    if (!this._compressSem) this._compressSem = new _Semaphore(this.compressWorkers);
+    const sem = this._compressSem;
+    return new Promise((resolve, reject) => {
+      sem.run(() => new Promise((release) => {
+        if (this.abortSignal?.aborted) {
+          release();
+          reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          return;
+        }
+        resolve(this._createGzipStream(release));
+      })).catch(reject);
+    });
+  }
+
+  /** 流式压缩 Worker: 接收 {init} -> {chunk,seq}* -> {end}, 每块处理完回 ack (背压),
+   *  结束时回传 {digest, compressed}。 */
+  _createGzipStream(release) {
+    if (!this._swUrl) {
+      const code = [
+        "let st=null;",
+        "self.onmessage=async function(e){",
+        "  const d=e.data;",
+        "  try{",
+        "    if(d.init){",
+        "      const cs=new CompressionStream('gzip');",
+        "      st={ w:cs.writable.getWriter(), out:[], reading:null };",
+        "      const rd=cs.readable.getReader();",
+        "      st.reading=(async()=>{ while(true){ const {done,value}=await rd.read(); if(done)break; st.out.push(value); } })();",
+        "      return;",
+        "    }",
+        "    if(d.chunk){",
+        "      const u=d.chunk instanceof Uint8Array?d.chunk:new Uint8Array(d.chunk);",
+        "      await st.w.write(u);",
+        "      self.postMessage({ ack:d.seq });",
+        "      return;",
+        "    }",
+        "    if(d.end){",
+        "      await st.w.close(); await st.reading;",
+        "      const total=st.out.reduce((a,b)=>a+b.byteLength,0); const c=new Uint8Array(total); let o=0;",
+        "      for(const x of st.out){ c.set(x,o); o+=x.byteLength; }",
+        "      const h=new Uint8Array(await crypto.subtle.digest('SHA-256', c.buffer));",
+        "      let hex=''; for(const b of h) hex+=b.toString(16).padStart(2,'0');",
+        "      self.postMessage({ digest:'sha256:'+hex, compressed:c }, [c.buffer]); st=null;",
+        "    }",
+        "  }catch(err){ self.postMessage({ error:String(err&&err.message||err) }); }",
+        "};",
+      ].join('\n');
+      this._swUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+    }
+    const w = new Worker(this._swUrl);
+    let seq = 0, closed = false;
+    const pending = new Map();
+    const abortErr = () => Object.assign(new Error('Aborted'), { name: 'AbortError' });
+    const failAll = (err) => {
+      for (const p of pending.values()) { try { p.reject(err); } catch { /* ignore */ } }
+      pending.clear();
+    };
+    const onAbort = () => { failAll(abortErr()); cleanup(); };
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (this.abortSignal) this.abortSignal.removeEventListener('abort', onAbort);
+      try { w.terminate(); } catch { /* already gone */ }
+      release();
+    };
+    if (this.abortSignal) this.abortSignal.addEventListener('abort', onAbort, { once: true });
+    w.onmessage = (e) => {
+      const d = e.data || {};
+      if (d.ack != null) {
+        const p = pending.get(d.ack);
+        if (p) { pending.delete(d.ack); p.resolve(); }
+        return;
+      }
+      if (d.error) { failAll(new Error(d.error)); cleanup(); return; }
+      if (d.compressed) {
+        const p = pending.get('end');
+        if (p) { pending.delete('end'); p.resolve(d); }
+        cleanup();
+      }
+    };
+    w.onerror = (e) => { failAll(new Error('Worker error: ' + ((e && e.message) || 'unknown'))); cleanup(); };
+    w.postMessage({ init: true });
+    return {
+      push(chunk) {
+        if (closed) return Promise.reject(abortErr());
+        const s = ++seq;
+        return new Promise((res, rej) => {
+          pending.set(s, { resolve: res, reject: rej });
+          w.postMessage({ chunk, seq: s }, [chunk.buffer]);
+        });
+      },
+      finish() {
+        if (closed) return Promise.reject(abortErr());
+        return new Promise((res, rej) => {
+          pending.set('end', { resolve: res, reject: rej });
+          w.postMessage({ end: true });
+        });
+      },
+      cancel(err) {
+        if (closed) return;
+        failAll(err || abortErr());
+        cleanup();
+      },
+    };
   }
 
   /** 中止: reject 所有排队/在途的压缩任务并 terminate 全部 worker。
@@ -1927,6 +2090,8 @@ class _ByteStream {
     if (this.abortSignal && this.abortSignal.aborted) throw new DOMException('Aborted', 'AbortError');
     const { done, value } = await this.reader.read();
     if (done) { this.eof = true; return false; }
+    // 诊断: 解压流可能一次吐出超大块 (高压缩比文件), 会造成主线程大分配/GC 卡顿
+    if (value.byteLength > 4 * 1024 * 1024) console.log('[pull] big', Math.round(value.byteLength / 1048576) + 'MB');
     this.chunks.push(value);
     this.length += value.byteLength;
     return true;
@@ -1983,7 +2148,9 @@ class _ByteStream {
     return v;
   }
 
-  /** Yield up to `n` bytes in bounded chunks (default 4 MiB). */
+  /** Yield up to `n` bytes in bounded chunks (default 4 MiB).
+   *  零拷贝: 直接交出底层流的分块 (不足 chunkLimit 也可以), 只有跨越"层末尾"时才切 subarray。
+   *  旧实现每次把多块拼成新的 4MB 缓冲 —— 3GB 层会分配 3GB 垃圾, 触发 3s+ 的 GC 长任务。 */
   async *take(n, chunkLimit = 4 * 1024 * 1024) {
     let remaining = n;
     while (remaining > 0) {
@@ -1991,9 +2158,16 @@ class _ByteStream {
         if (!(await this._pull())) throw new Error('Unexpected EOF while reading entry data');
       }
       const take = Math.min(remaining, chunkLimit, this.length);
-      const v = this._view(take);
-      this._drop(take);
-      remaining -= take;
+      const first = this.chunks[0];
+      let v;
+      if (first.byteLength <= take) {
+        v = first; // 整块直接交出, 零拷贝
+        this._drop(first.byteLength);
+      } else {
+        v = first.subarray(0, take); // 只取需要的前缀, 剩余下次继续
+        this._drop(take);
+      }
+      remaining -= v.byteLength;
       yield v;
     }
   }
@@ -2028,6 +2202,8 @@ class _ByteStream {
    *  事件循环能渲染/处理在途 fetch 响应 —— 避免整层一次性主线程 memcpy 冻住页面。
    *  8MB/块: 单次主线程拷贝 ~10-30ms (低于 50ms 长任务阈值), 内存紧张时换页退化也更温和。
    *  直接从 this.chunks 拷入输出缓冲 (单次拷贝), 不再经 _view (那会先拼一份再 set 一份 = 双倍拷贝)。
+   *  块间让出用 _yieldToEventLoop (MessageChannel), 而非 setTimeout(0) —— 后者在
+   *  隐藏/被遮挡标签页会被钳制到 1s, 一层 23 块就变成 23s。
    *  注意: 必须返回 Uint8Array (而非 ArrayBuffer) —— _poolGzipChunks 用 c.buffer
    *  取底层 ArrayBuffer 做 transfer; ArrayBuffer 本身没有 .buffer, 会导致 transfer
    *  列表非法、每次并行压缩都抛错 (历史 bug: 所有 "并行上传" 层失败)。 */
@@ -2051,7 +2227,7 @@ class _ByteStream {
       this._drop(take);
       out.push(buf);
       remaining -= take;
-      if (remaining > 0) await new Promise((r) => setTimeout(r, 0)); // 让出事件循环
+      if (remaining > 0) await _yieldToEventLoop(); // 让出事件循环 (不受定时器钳制)
     }
     return out;
   }

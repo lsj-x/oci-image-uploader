@@ -182,14 +182,14 @@ async function walkAndScan(stream, onProgress) {
     }
     await data.skip(padded - size);
   }
-  return { entries, raw, count };
+  return { entries, raw, count, decompressed };
 }
 
 self.onmessage = async (e) => {
   const { id, file } = e.data;
   try {
     const stream = file.stream().pipeThrough(new DecompressionStream('gzip'));
-    const { entries, raw, count } = await walkAndScan(stream, (p) => {
+    const { entries, raw, count, decompressed } = await walkAndScan(stream, (p) => {
       self.postMessage({ id, type: 'progress', ...p });
     });
     const rawArr = [];
@@ -198,6 +198,7 @@ self.onmessage = async (e) => {
     // 主线程只需 count + 前 20 条 (报错诊断用) + raw 元数据 (manifest/config/层 json)。
     self.postMessage({ id, type: 'done', count, first20: entries.slice(0, 20), raw: rawArr, decompressed }, rawArr.map(([, v]) => v.buffer));
   } catch (err) {
+    console.error('[scan.worker] error:', String((err && err.message) || err));
     self.postMessage({ id, type: 'error', error: String((err && err.message) || err) });
   }
 };
