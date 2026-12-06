@@ -952,6 +952,7 @@ export class OciClient {
 
     if (uploadAsIs) {
       for await (const chunk of data.take(size)) {
+        if (this.abortSignal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
         await sink.write(chunk);
         onProgress(sink.total, 'uploading');
       }
@@ -959,6 +960,12 @@ export class OciClient {
       const cs = new CompressionStream('gzip');
       const writer = cs.writable.getWriter();
       const reader = cs.readable.getReader();
+      // 取消竞速: consume 侧 (sink.write -> PATCH fetch, 带 signal) 在 abort 时会先死,
+      // 但主循环若正卡在 writer.write 的背压上 (readable 侧无人读 -> 背压永不释放)
+      // 就会永久挂起, 表现为"点一次取消没立即中断"。让主循环每块都跟 abort 竞速,
+      // 取消时立即抛 AbortError, 不再等背压。
+      const abortP = this._abortPromise();
+      abortP.catch(() => {}); // 未 abort 时避免 unhandled rejection
       const consume = (async () => {
         while (true) {
           const { done, value } = await reader.read();
@@ -967,8 +974,10 @@ export class OciClient {
           onProgress(sink.total, 'uploading');
         }
       })();
+      consume.catch(() => {}); // 中止时 consume 先死, 避免 unhandled rejection
       for await (const chunk of data.take(size)) {
-        await writer.write(chunk);
+        if (this.abortSignal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+        await Promise.race([writer.write(chunk), abortP]);
       }
       await writer.close();
       await consume;
@@ -2243,6 +2252,7 @@ class _ByteStream {
     const out = [];
     let remaining = n;
     while (remaining > 0) {
+      if (this.abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
       const take = Math.min(remaining, chunkSize);
       if (!(await this._ensure(take))) {
         throw new Error(`Unexpected EOF: need ${n} bytes, got ${n - remaining + this.length}`);
