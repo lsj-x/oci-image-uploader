@@ -148,7 +148,8 @@
           <div class="iu-bar"><div class="iu-bar-fill" :style="{ width: percent + '%' }"></div></div>
           <div class="iu-progress-info">
             <div v-if="progress.phase === 'libscan'">扫描全库<template v-if="progress.libScan"> · tags {{ progress.libScan.tagsDone }}/{{ progress.libScan.tagsTotal }}</template></div>
-            <div v-else>已传 {{ formatBytes(uploadedBytes) }} / 共 {{ progress.totalLayers }} 层 · 已用 {{ elapsedText }}<template v-if="memText"> · 内存 {{ memText }}</template></div>
+            <div v-else-if="progress.phase === 'scanning' && progress.scanEntries != null">后台扫描中 (不卡页面) · 已扫 {{ progress.scanEntries }} 条目 · 已读取 {{ formatBytes(progress.scanDecompressed || 0) }}<template v-if="elapsedText"> · 已用 {{ elapsedText }}</template></div>
+            <div v-else>已传 {{ formatBytes(uploadedBytes) }} / 共 {{ progress.totalLayers }} 层 · 已用 {{ elapsedText }}<template v-if="memText"> · 内存 {{ memText }}</template><template v-if="progress.scanTotal"> · 已读取 {{ formatBytes(progress.scanTotal) }}</template></div>
             <div v-if="speedText">速率 {{ speedText }} · {{ etaText }}</div>
           </div>
           <!-- docker push 式: 每层一行 (digest + 状态 + 文本进度条), 最多 10 行, 超出右侧滚动 -->
@@ -172,6 +173,10 @@
                 <template v-if="ls && (ls.status === 'done' || ls.status === 'mounted' || ls.status === 'skipped')">✔ 完成<template v-if="ls.elapsedMs != null"> · {{ fmtMs(ls.elapsedMs) }}</template></template>
                 <template v-else-if="ls && ls.status === 'compressing'">压缩中</template>
                 <template v-else-if="ls && ls.status === 'failed'">✕ 失败</template>
+              </span>
+              <span v-if="ls && ls.mode" class="iu-layer-mode" :class="'mode-' + ls.mode"
+                :title="ls.mode === 'parallel' ? '小层缓冲进内存, Worker 并行压缩+上传' : '大层/已压缩层, 边解压边串行上传 (digest 传完才出)'">
+                {{ ls.mode === 'parallel' ? '并行上传' : '边解压边传' }}
               </span>
             </div>
           </div>
@@ -573,6 +578,9 @@ async function handleUpload() {
         progress.phase = p.phase || '';
         if (p.layerStates) progress.layerStates = p.layerStates.slice();
         if (p.libScan) progress.libScan = p.libScan;
+        if (p.scanEntries != null) progress.scanEntries = p.scanEntries;
+        if (p.scanDecompressed != null) progress.scanDecompressed = p.scanDecompressed;
+        if (p.scanTotal != null) progress.scanTotal = p.scanTotal;
         if (p.memInflight != null) progress.memInflight = p.memInflight;
         if (p.elapsedMs != null) totalElapsed.value = p.elapsedMs;
         // ETA 速率样本: (时间, 累计实际已发字节); 窗口裁剪在 recentSpeed 里做
@@ -704,7 +712,7 @@ async function handleUpload() {
 /* docker push 式: 每层一行 (digest + 状态 + 文本进度条), 最多 10 行, 超出右侧滚动 */
 .iu-layerlist { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; max-height: 254px; overflow-y: auto; padding-right: 4px; }
 .iu-layer-row {
-  display: grid; grid-template-columns: 20px 88px 1fr 96px;
+  display: grid; grid-template-columns: 20px 88px 1fr 96px 72px;
   align-items: center; gap: 8px; font-size: 12px; line-height: 20px;
 }
 .iu-layer-idx { font-weight: 700; color: #8b95a5; text-align: right; }
@@ -721,4 +729,8 @@ async function handleUpload() {
 .iu-layer-row.ls-mounted .iu-layer-pct { color: #6b46c1; font-weight: 600; }
 .iu-layer-row.ls-failed .iu-layer-pct { color: #c53030; }
 .iu-layer-row.ls-retrying .iu-layer-pct { color: #b57515; }
+/* 层路径标注: 并行上传 (小层缓冲+Worker 并行) / 边解压边传 (大层串行流式) */
+.iu-layer-mode { font-size: 11px; text-align: center; white-space: nowrap; padding: 1px 6px; border-radius: 8px; }
+.iu-layer-mode.mode-parallel { color: #2d7ff9; background: #eaf2fe; }
+.iu-layer-mode.mode-stream { color: #8a6d1a; background: #fff8e6; }
 </style>

@@ -9,18 +9,23 @@
 // Raw-layer size at/under which the streaming path buffers the *compressed*
 // output so it can HEAD-check / cross-repo mount-check the registry and skip
 // re-uploading existing blobs (re-upload cache). Compressed size is always
-// <= raw, so this bounds the buffered Blob. Note: the compressed chunks are
-// accumulated in a JS array before the Blob is created, so peak heap ~=
-// compressed size; 5 GiB is the practical ceiling for a browser tab.
-// Larger layers stream straight to the registry (no cache) to keep memory low.
-const LAYER_BUFFER_LIMIT = 5 * 1024 * 1024 * 1024;
+// <= raw, so this bounds the buffered Blob.
+// 1GB (was 5GB): a single buffered layer peaked at ~512MB compressed; 5GB 允许的
+// 大层缓冲在内存紧张时会触发换页 (整层 memcpy 从 ms 退化到秒级)。更大层直接
+// 流式上传到 registry (无缓存, 但内存恒定 ~4MB)。
+const LAYER_BUFFER_LIMIT = 1 * 1024 * 1024 * 1024;
 
 // .tar.gz 流式路径流水线: 原始层 <= 此大小的 docker 层缓冲进内存, 交给 Worker 池并行压缩;
 // 更大的层维持串行流式 (边压边传, 内存有界)。
-const PIPELINE_BUFFER_LIMIT = 512 * 1024 * 1024;
+// 384MB (was 1GB): 实测 1GB 在途时页面实际占用 2.8GB (raw + worker 内压缩副本 +
+// 待传压缩 blob, 约 2.8 倍), 在 16GB 机 (空闲仅 ~3.4GB) 触发换页, 32MB 拷贝退化到
+// 秒级 -> 长任务爆发页面卡死。压到 384MB 使实际占用 ~1GB, 留足余量。
+const PIPELINE_BUFFER_LIMIT = 384 * 1024 * 1024;
 // 流水线在途上限 (按原始层大小计): 限制峰值内存
-// (worker 内 raw+compressed + 待传压缩 blob, 实际峰值约 2 倍该值)。
-const PIPELINE_MAX_INFLIGHT_BYTES = 1024 * 1024 * 1024;
+// (worker 内 raw+compressed + 待传压缩 blob, 实际峰值约 2.8 倍该值)。
+// 384MB 在途 ≈ 1GB 实际峰值; 对 16GB 机器留足余量避免换页。想更并行就调大 (更吃内存, 可能卡)。
+// 必须 <= PIPELINE_BUFFER_LIMIT: 否则单个大层 (> 上限) 会使 waitSlot 直接放行, 突破限制。
+const PIPELINE_MAX_INFLIGHT_BYTES = 384 * 1024 * 1024;
 
 // ---------- 全库复用: digest -> 源 repo 表 (会话级缓存) ----------
 // 扫全库代价高 (请求数 = repo 数 + tag 数), 结果缓存到模块级:
@@ -438,7 +443,7 @@ export class OciClient {
         while (true) {
           try {
             layers[idx] = await this._ensureLayerBlob(name, kind, layerName, src, index, layerProgress, idx, layerNames.length, mountCandidates);
-            layerStates[idx] = { digest: layers[idx].digest, status: layers[idx].mounted ? 'mounted' : 'done', bytes: layers[idx].size, size: layers[idx].size, elapsedMs: Date.now() - layerStartTs, startedAt: layerStartTs };
+            layerStates[idx] = { digest: layers[idx].digest, status: this._uiLayerStatus(layers[idx].status), bytes: layers[idx].size, size: layers[idx].size, elapsedMs: Date.now() - layerStartTs, startedAt: layerStartTs };
             onProgress({ layerIndex: idx + 1, totalLayers: layerNames.length, layerBytes: layers[idx].size, totalBytes, phase: 'uploaded', layerStates });
             break;
           } catch (err) {
@@ -468,7 +473,8 @@ export class OciClient {
         digest: configDigest,
         size: configBytes.byteLength,
       },
-      layers,
+      // 只保留 manifest 规范字段 (mediaType/digest/size), 去掉内部 status 字段
+      layers: layers.map((l) => ({ mediaType: l.mediaType, digest: l.digest, size: l.size })),
     };
     const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
     const manifestDigest = `sha256:${await this._sha256Hex(manifestBytes)}`;
@@ -513,16 +519,32 @@ export class OciClient {
     onProgress({ layerIndex: 0, totalLayers: 0, layerBytes: 0, totalBytes, phase: 'scanning' });
 
     // ---- pass 1: metadata (headers + small JSON payloads) ----
-    const meta = await this._scanGzipMetadata(file);
+    // 扫描进度 (后台 Worker) 转发给 UI: 已扫条目数 + 已读取字节数
+    const meta = await this._scanGzipMetadata(file, (p) => {
+      onProgress({ layerIndex: 0, totalLayers: 0, layerBytes: 0, totalBytes, phase: 'scanning', scanEntries: p.entries, scanDecompressed: p.decompressed });
+    });
+    // 扫描完成: 镜像包总大小 (解压后 tar 字节数) 固定下来, 供 UI 在上传阶段持续显示
+    const _t0 = performance.now();
+    const scanTotal = meta.totalDecompressed || 0;
+    const scanEntryCount = meta.count ?? (meta.entries ? meta.entries.length : 0);
+    onProgress({ layerIndex: 0, totalLayers: 0, layerBytes: 0, totalBytes, phase: 'scanning', scanEntries: scanEntryCount, scanDecompressed: scanTotal, scanTotal });
+    const _t1 = performance.now();
     const plan = this._resolveStreamingPlan(meta, tag);
+    const _t2 = performance.now();
 
     const configBytes = meta.raw.get(plan.configEntryName);
     if (!configBytes) throw new Error(`Invalid archive: config blob ${plan.configEntryName} not found`);
     const configDigest = `sha256:${await this._sha256Hex(configBytes)}`;
+    const _t3 = performance.now();
+    // plan 已解析完, meta.raw 里其余捕获 (manifest.json / 各层 <id>/json 等) 不再需要,
+    // 立即释放 (大镜像可能有上万个层 json, 几十 MB)。
+    meta.raw.clear();
 
     // ---- config blob ----
     onProgress({ layerIndex: 0, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'config' });
     await this._ensureBlob(name, configDigest, configBytes);
+    const _t4 = performance.now();
+    console.log('[timing] scanReport', Math.round(_t1-_t0), 'plan', Math.round(_t2-_t1), 'configHash', Math.round(_t3-_t2), 'configUpload', Math.round(_t4-_t3), '| total', Math.round(_t4-_t0));
 
     // ---- pass 2: stream each layer as it appears in the tar ----
     // 流水线: 小 docker 原始层 (<= PIPELINE_BUFFER_LIMIT) 缓冲进内存 -> Worker 池并行压缩
@@ -557,27 +579,36 @@ export class OciClient {
       if (idx == null) return false; // not a layer we need -> parser skips it
       const layer = plan.layers[idx];
       const layerStartTs = Date.now();
+      // 先判定走哪条路径 (并行流水线 vs 串行流式), 供 UI 标注 "并行上传" / "边解压边传"
+      const head = size >= 2 ? await data.peek(2) : new Uint8Array(0);
+      const alreadyGzip = head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b;
+      const isParallel = layer.kind === 'docker' && !alreadyGzip && size <= PIPELINE_BUFFER_LIMIT;
       // size = 原始层大小: 压缩阶段 UI 可用 bytes/size 估算层内进度
-      // startedAt: UI 用它实时走秒显示层耗时
-      layerStates[idx] = { digest: '', status: 'compressing', bytes: 0, size, startedAt: layerStartTs };
+      // startedAt: UI 用它实时走秒显示层耗时; mode: UI 标注并行/串行
+      layerStates[idx] = { digest: '', status: 'compressing', bytes: 0, size, startedAt: layerStartTs, mode: isParallel ? 'parallel' : 'stream' };
       onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'compressing', layerStates });
 
       // 流水线路径: 小 docker 原始层 -> 缓冲 -> 后台 job (Worker 压缩 + 并行上传)
       // 注意: 层本身已是 gzip (1f 8b) 时不能进流水线 (会二次压缩), 走串行 as-is 路径
-      const head = size >= 2 ? await data.peek(2) : new Uint8Array(0);
-      const alreadyGzip = head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b;
-      if (layer.kind === 'docker' && !alreadyGzip && size <= PIPELINE_BUFFER_LIMIT) {
+      if (isParallel) {
         await waitSlot(size);
-        const raw = await data.takeBuffer(size);
+        // 按 32MB 分块读 (块间让出事件循环), 避免整层一次性主线程 memcpy 冻住页面
+        const _tc0 = performance.now();
+        const chunks = await data.takeChunked(size);
+        const _tc1 = performance.now();
+        if (idx < 6) console.log('[timing] layer', idx + 1, 'takeChunked', Math.round(_tc1 - _tc0), 'ms', Math.round(size / 1048576) + 'MB');
         const jobP = (async () => {
           // 中止后不再启动新压缩 (worker 池已被 terminate, 防止重建后后台空跑)
           if (this.abortSignal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
           let held = size; memInflight += size; // 原始字节 (transfer 给 worker 后仍算本 tab 内存)
           try {
-            const { blob, digest, size: csize } = await this._gzipAndDigestBuffer(raw, (sent) => {
+            const _tg0 = performance.now();
+            const { blob, digest, size: csize } = await this._gzipAndDigestChunks(chunks, (sent) => {
               layerStates[idx] = { ...(layerStates[idx] || {}), status: 'compressing', bytes: sent };
               onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase: 'compressing', layerStates });
             });
+            const _tg1 = performance.now();
+            if (idx < 6) console.log('[timing] layer', idx + 1, 'gzip', Math.round(_tg1 - _tg0), 'ms');
             held = csize; memInflight += csize - size; // 原始字节释放, 压缩 blob 接管
             // digest 压缩完即已知, 上传中也要显示 (不再等 Pushed 才出现)
             layerStates[idx] = { ...(layerStates[idx] || {}), digest, status: 'uploading', bytes: 0, size: csize };
@@ -592,12 +623,13 @@ export class OciClient {
               mountFrom,
             ));
             const elapsedMs = Date.now() - layerStartTs;
-            layerStates[idx] = { digest, status: st === 'mounted' ? 'mounted' : (st === 'exists' ? 'skipped' : 'done'), bytes: csize, size: csize, elapsedMs, startedAt: layerStartTs };
+            layerStates[idx] = { digest, status: this._uiLayerStatus(st), bytes: csize, size: csize, elapsedMs, startedAt: layerStartTs };
             onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: csize, totalBytes, phase: 'uploaded', layerStates });
             return { digest, size: csize, mounted: st === 'mounted' };
           } catch (err) {
             // 用户取消 (AbortError) 不刷"失败"状态: 整个上传已中止, UI 显示"已中断"
             if (err?.name !== 'AbortError') {
+              console.error('[pipeline] layer', idx + 1, 'failed:', err);
               layerStates[idx] = { ...(layerStates[idx] || {}), status: 'failed', error: err?.message || String(err) };
               onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: 0, totalBytes, phase: 'failed', layerStates });
             }
@@ -616,14 +648,17 @@ export class OciClient {
       }
 
       // 串行路径: 大 docker 层 / OCI 层 (已知 digest, 先 HEAD/mount 检查再流式)
+      const _ts0 = performance.now();
       const desc = await this._streamLayerToRegistry(name, layer, data, size, (sent, phase) => {
         const prev = layerStates[idx] || {};
         // OCI 层 digest 在 manifest 里已知, 上传中即可显示; docker 大层压缩完才可知
         layerStates[idx] = { ...prev, digest: layer.kind === 'oci' ? layer.digest : (prev.digest || ''), status: phase, bytes: sent };
         onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: sent, totalBytes, phase, layerStates });
       }, mountFrom);
+      const _ts1 = performance.now();
+      console.log('[timing] layer', idx + 1, 'serial', Math.round(_ts1 - _ts0), 'ms', Math.round(size / 1048576) + 'MB', desc.status);
       const elapsedMs = Date.now() - layerStartTs;
-      layerStates[idx] = { digest: desc.digest, status: desc.mounted ? 'mounted' : 'done', bytes: desc.size, size: desc.size, elapsedMs, startedAt: layerStartTs };
+      layerStates[idx] = { digest: desc.digest, status: this._uiLayerStatus(desc.status), bytes: desc.size, size: desc.size, elapsedMs, startedAt: layerStartTs };
       onProgressMem({ layerIndex: idx + 1, totalLayers: plan.layers.length, layerBytes: desc.size, totalBytes, phase: 'uploaded', layerStates });
       doneByEntry.set(entryName, desc);
       return true;
@@ -665,10 +700,20 @@ export class OciClient {
 
   /** Pass 1 of the streaming path: walk tar headers, keep small JSON payloads
    *  (manifest.json / index.json / oci-layout / config / small blobs). */
-  async _scanGzipMetadata(file) {
+  async _scanGzipMetadata(file, onScanProgress = null) {
+    // 优先后台 Worker 扫描 (主线程不卡, 页面可正常滑动); Worker 不可用/失败时回退主线程扫描。
+    const workerMeta = await this._scanGzipMetadataInWorker(file, onScanProgress);
+    if (workerMeta) return workerMeta;
+    return this._scanGzipMetadataMainThread(file);
+  }
+
+  /** 主线程扫描 (回退路径): 会占满主线程 ~90s, 页面卡死, 但保证功能可用。 */
+  async _scanGzipMetadataMainThread(file) {
     const meta = { entries: [], raw: new Map() };
+    let totalDecompressed = 0;
     const stream = file.stream().pipeThrough(new DecompressionStream('gzip'));
     await this._walkTarStream(stream, async ({ name, size, data }) => {
+      totalDecompressed += 512 + Math.ceil(size / 512) * 512; // 与 Worker 口径一致: tar 头 + 数据(补齐 512)
       meta.entries.push(name);
       const small = size <= 16 * 1024 * 1024;
       const isMeta = small && (
@@ -676,6 +721,7 @@ export class OciClient {
         name === 'index.json' ||
         name === 'oci-layout' ||
         /^[0-9a-f]{64}\.json$/.test(name) ||
+        /^[0-9a-f]{64}\/json$/.test(name) || // docker config/layer json: <id>/json
         name.startsWith('blobs/sha256/')
       );
       if (isMeta) {
@@ -684,7 +730,63 @@ export class OciClient {
       }
       return false;
     });
-    return meta;
+    // 诊断: 大文件报 Unrecognized 时, 看 pass 1 到底扫到多少条目 / 有没有 manifest.json
+    console.log('[scanGzipMetadata] entries=', meta.entries.length,
+      'hasManifest=', meta.entries.includes('manifest.json'),
+      'hasIndex=', meta.entries.includes('index.json'),
+      'manifestLike=', meta.entries.filter((n) => /manifest/i.test(n)).slice(0, 10),
+      'rawKeys=', [...meta.raw.keys()],
+      'last20=', meta.entries.slice(-20));
+    return { entries: meta.entries, raw: meta.raw, totalDecompressed };
+  }
+
+  /** 后台 Worker 扫描: 主线程不卡。成功返回 { entries, raw }; 任何失败返回 null (回退主线程)。 */
+  _scanGzipMetadataInWorker(file, onScanProgress) {
+    return new Promise((resolve) => {
+      let worker;
+      try {
+        worker = new Worker(new URL('./scan.worker.js', import.meta.url), { type: 'module' });
+      } catch (err) {
+        resolve(null); // Worker 创建失败 -> 回退主线程
+        return;
+      }
+      const id = Math.random().toString(36).slice(2);
+      let settled = false;
+      const cleanup = () => { clearTimeout(timer); try { worker.terminate(); } catch {} };
+      // 安全网: 20 分钟还没扫完 (异常/卡死), 终止并回退主线程
+      const timer = setTimeout(() => {
+        if (settled) return; settled = true; cleanup(); resolve(null);
+      }, 20 * 60 * 1000);
+      const onAbort = () => {
+        if (settled) return; settled = true; cleanup();
+        resolve(null); // 中止: 回退 (主线程扫描也会因 abort 抛错)
+      };
+      if (this.abortSignal) {
+        if (this.abortSignal.aborted) { onAbort(); return; }
+        this.abortSignal.addEventListener('abort', onAbort, { once: true });
+      }
+      worker.onmessage = (e) => {
+        const d = e.data;
+        if (d.id !== id) return;
+        if (d.type === 'progress') { if (onScanProgress) onScanProgress(d); return; }
+        if (settled) return;
+        if (d.type === 'done') {
+          settled = true; cleanup();
+          // Worker 只回传 count + first20 + raw (不传全量 entries, 避免大数组结构化克隆卡顿)
+          resolve({ count: d.count, first20: d.first20 || [], raw: new Map(d.raw), totalDecompressed: d.decompressed || 0 });
+          return;
+        }
+        if (d.type === 'error') {
+          settled = true; cleanup();
+          resolve(null); // 回退主线程
+        }
+      };
+      worker.onerror = () => {
+        if (settled) return; settled = true; cleanup();
+        resolve(null); // 回退主线程
+      };
+      worker.postMessage({ id, file });
+    });
   }
 
   /** Resolve archive format + the exact entries to upload from captured metadata. */
@@ -692,14 +794,19 @@ export class OciClient {
     const decoder = new TextDecoder('utf-8');
     const text = (n) => { const b = meta.raw.get(n); return b == null ? null : decoder.decode(b); };
     const hasManifest = meta.raw.has('manifest.json');
-    const hasOciLayout = meta.raw.has('oci-layout') || meta.entries.includes('oci-layout');
+    // oci-layout 必被 isMetaEntry 捕获进 raw (极小文件), 无需再查全量 entries
+    const hasOciLayout = meta.raw.has('oci-layout');
     const hasIndex = meta.raw.has('index.json');
+    // 条目数/前 20 条 (报错诊断用): Worker 路径回传 count+first20, 主线程回退路径有全量 entries
+    const entryCount = meta.count ?? (meta.entries ? meta.entries.length : 0);
+    const first20 = meta.first20 ?? (meta.entries ? meta.entries.slice(0, 20) : []);
 
     let kind;
     if (hasOciLayout || (hasIndex && !hasManifest)) kind = 'oci';
     else if (hasManifest) kind = 'docker';
     else if (hasIndex) kind = 'oci';
-    else throw new Error('Unrecognized archive: need manifest.json (docker) or index.json+oci-layout (OCI)');
+    else throw new Error(`Unrecognized archive: need manifest.json (docker) or index.json+oci-layout (OCI). ` +
+      `pass1 扫到 ${entryCount} 个条目; 前 20: ${first20.join(', ') || '(空)'}`);
 
     if (kind === 'docker') {
       const manifestList = JSON.parse(text('manifest.json'));
@@ -759,7 +866,7 @@ export class OciClient {
     if (knownDigest && await this._checkBlobExists(repoName, knownDigest)) {
       await data.skip(size);
       onProgress(size, 'uploaded');
-      return { digest: knownDigest, size };
+      return { digest: knownDigest, size, status: 'exists' };
     }
 
     // Cross-repo mount: digest is known (OCI layer) and the blob exists in one of
@@ -767,7 +874,7 @@ export class OciClient {
     if (knownDigest && await this._tryMountBlob(repoName, knownDigest, mountFrom)) {
       await data.skip(size);
       onProgress(size, 'mounted');
-      return { digest: knownDigest, size, mounted: true };
+      return { digest: knownDigest, size, mounted: true, status: 'mounted' };
     }
 
     const head = size >= 2 ? await data.peek(2) : new Uint8Array(0);
@@ -783,7 +890,7 @@ export class OciClient {
       const { blob, digest, size: csize } = await this._compressLayerToBlob(data, size, (sent) => onProgress(sent, 'compressing'));
       const st = await this._ensureBlobChunked(repoName, digest, blob, csize, contentType, (sent) => onProgress(sent, 'uploading'), mountFrom);
       onProgress(csize, st === 'mounted' ? 'mounted' : 'uploaded');
-      return { digest, size: csize, mounted: st === 'mounted' };
+      return { digest, size: csize, mounted: st === 'mounted', status: st };
     }
 
     // Stream straight to the registry (OCI as-is, or large docker layers).
@@ -816,7 +923,7 @@ export class OciClient {
 
     const desc = await sink.finish();
     onProgress(desc.size, 'uploaded');
-    return desc;
+    return { ...desc, status: 'uploaded' };
   }
 
   /** Compress a raw layer entry into a Blob, hashing incrementally (no whole-tar
@@ -825,27 +932,31 @@ export class OciClient {
     const cs = new CompressionStream('gzip');
     const writer = cs.writable.getWriter();
     const reader = cs.readable.getReader();
-    const hasher = new Sha256();
+    const hashWorker = new HashWorker();
     const parts = [];
     let total = 0;
     const consume = (async () => {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        hasher.update(value);
+        hashWorker.update(value); // 哈希丢后台 Worker, 主线程不碰
         parts.push(value);
         total += value.byteLength;
         if (onBytes) onBytes(total);
       }
     })();
-    for await (const chunk of data.take(size)) {
-      await writer.write(chunk);
+    try {
+      for await (const chunk of data.take(size)) {
+        await writer.write(chunk);
+      }
+      await writer.close();
+      await consume;
+      const digest = `sha256:${await hashWorker.finish()}`;
+      const blob = new Blob(parts, { type: 'application/octet-stream' });
+      return { blob, digest, size: total };
+    } finally {
+      hashWorker.terminate();
     }
-    await writer.close();
-    await consume;
-    const digest = `sha256:${hasher.hex()}`;
-    const blob = new Blob(parts, { type: 'application/octet-stream' });
-    return { blob, digest, size: total };
   }
 
   /** Sequential tar walk over a decompressed byte stream. The handler must consume
@@ -853,15 +964,41 @@ export class OciClient {
   async _walkTarStream(stream, handler) {
     const data = new _ByteStream(stream, this.abortSignal);
     const decoder = new TextDecoder('utf-8');
+    let count = 0;
+    let endReason = 'eof';
+    let pending = null; // 预读 header: 多成员 tar 里, 零块(成员分隔)后的下一条目
     while (true) {
       let header;
-      try {
-        header = await data.readExact(512);
-      } catch (err) {
-        if (err?.name === 'AbortError') throw err; // 用户取消: 不能当 EOF 吞掉
-        break; // EOF (some tars omit the trailing zero blocks)
+      if (pending) { header = pending; pending = null; }
+      else {
+        try {
+          header = await data.readExact(512);
+        } catch (err) {
+          if (err?.name === 'AbortError') throw err; // 用户取消: 不能当 EOF 吞掉
+          endReason = `readExact-throw: ${err?.message || err}`;
+          break;
+        }
       }
-      if (this._isZeroBlock(header)) break; // end-of-archive marker
+      if (this._isZeroBlock(header)) {
+        // 零块: 可能是真结束(后接 EOF), 也可能是多成员 tar 的成员分隔(后接下一成员条目).
+        // 向后探测: 跳过连续零块; 遇到有效 tar 头 → 继续(多成员); 遇到 EOF/垃圾 → 结束.
+        let isEnd = false;
+        while (true) {
+          let probe;
+          try { probe = await data.readExact(512); }
+          catch (err) {
+            if (err?.name === 'AbortError') throw err;
+            isEnd = true; break;
+          }
+          if (this._isZeroBlock(probe)) continue; // 继续跳过零块
+          if (!this._looksLikeTarHeader(probe)) { isEnd = true; break; } // 尾部垃圾, 当结束
+          pending = probe; // 有效 header → 下一成员, 继续走
+          break;
+        }
+        if (isEnd) { endReason = 'zero-block'; break; }
+        continue;
+      }
+      count++;
       const name = this._parseTarString(decoder, header, 0, 100);
       const prefix = this._parseTarString(decoder, header, 345, 155);
       const fullName = ((prefix ? prefix + '/' : '') + name).replace(/^\.\//, '');
@@ -875,6 +1012,7 @@ export class OciClient {
       if (!consumed) await data.skip(size);
       await data.skip(padded - size);
     }
+    console.log('[walkTarStream] ended:', endReason, 'entries=', count);
   }
 
   /** Detect archive type: 'docker' (docker-archive) or 'oci' (OCI layout).
@@ -927,7 +1065,7 @@ export class OciClient {
       const st = await this._ensureBlobChunked(name, digest, bytes, bytes.byteLength, undefined, (sent) => {
         if (onProgress) onProgress({ phase: 'uploading', layerIndex: i + 1, totalLayers: total, layerBytes: sent, layerSize: bytes.byteLength, digest });
       }, mountFrom);
-      return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest, size: bytes.byteLength, mounted: st === 'mounted' };
+      return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest, size: bytes.byteLength, status: st };
     }
     const layerDigest = await this._digestAndGzipForUpload(name, layerName, file, entry, onProgress, i, total, mountFrom);
     return layerDigest;
@@ -953,7 +1091,7 @@ export class OciClient {
         (sent) => onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: sent, totalBytes, phase: 'uploading', layerSize: bytes.byteLength }),
         mountFrom,
       );
-      return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest, size: bytes.byteLength, mounted: st === 'mounted' };
+      return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest, size: bytes.byteLength, status: st };
     }
     // Raw layer -> stream-gzip + digest + chunked upload.
     const { blob, digest, size } = await this._gzipAndDigest(file, entry, (bytesDone) => {
@@ -966,7 +1104,15 @@ export class OciClient {
       (sent) => onProgress({ layerIndex: i + 1, totalLayers: total, layerBytes: sent, totalBytes, phase: 'uploading', layerSize: size }),
       mountFrom,
     );
-    return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest: layerDigest, size, mounted: st === 'mounted' };
+    return { mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip', digest: layerDigest, size, status: st };
+  }
+
+  /** 层结果 ('exists'/'mounted'/'uploaded') -> UI 状态 ('skipped'/'mounted'/'done')。
+   *  'exists' = blob 已在 registry (HEAD 200, 零传输); 'mounted' = 跨 repo mount 成功; 'uploaded' = 实际上传。 */
+  _uiLayerStatus(st) {
+    if (st === 'uploaded') return 'done';
+    if (st === 'exists') return 'skipped';
+    return 'mounted';
   }
 
   // ---------- registry helpers ----------
@@ -1438,6 +1584,20 @@ export class OciClient {
     return true;
   }
 
+  /** 判断一个 512 字节块是否像 tar 头 (ustar 魔数 或 名字字段可打印).
+   *  用于多成员 tar 探测: 零块后若跟的是有效头 → 下一成员, 继续走. */
+  _looksLikeTarHeader(buf) {
+    // ustar 魔数 "ustar" 在偏移 257-261
+    if (buf[257] === 0x75 && buf[258] === 0x73 && buf[259] === 0x74 &&
+        buf[260] === 0x61 && buf[261] === 0x72) return true;
+    for (let i = 0; i < 100; i++) {
+      const b = buf[i];
+      if (b === 0) break;
+      if (b < 0x20 || b > 0x7e) return false;
+    }
+    return true;
+  }
+
   _parseTarString(decoder, buf, start, len) {
     let end = start;
     const max = start + len;
@@ -1486,12 +1646,14 @@ export class OciClient {
     this._workerFree = this._workers.length;
   }
 
-  /** 分块压缩: chunks 是主线程按 64MB 切的 ArrayBuffer[], Worker 拼接压缩。返回 {digest, compressed} 或 null。 */
+  /** 分块压缩: chunks 是主线程按块切的 Uint8Array[] (也兼容 ArrayBuffer[])。
+   *  Worker 拼接压缩。返回 {digest, compressed} 或 null。 */
   _poolGzipChunks(chunks) {
     if (typeof Worker === 'undefined' || typeof crypto === 'undefined' || !crypto.subtle) return Promise.resolve(null);
     if (this.abortSignal?.aborted) return Promise.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
     this._ensureWorkers();
-    const bufs = chunks.map(c => c.buffer);
+    // 取底层 ArrayBuffer 做 transfer: Uint8Array 用 .buffer; 已是 ArrayBuffer 则原样使用。
+    const bufs = chunks.map((c) => (c instanceof Uint8Array ? c.buffer : c));
     return new Promise((resolve, reject) => {
       this._workerQueue.push({ chunks: bufs, transfer: bufs, resolve, reject });
       this._pumpWorkerPool();
@@ -1647,6 +1809,50 @@ export class OciClient {
       total += value.byteLength;
       if (onBytes) onBytes(total);
     }
+    const digest = `sha256:${hasher.hex()}`;
+    const blob = new Blob(parts, { type: 'application/octet-stream' });
+    return { blob, digest, size: total };
+  }
+
+  /** 分块版 _gzipAndDigestBuffer: chunks 是主线程按块切的 Uint8Array[]。
+   *  目的: 避免 takeBuffer 的整层 (可达 2GB) 一次性主线程 memcpy 卡顿 —— 主线程只做分块拷贝
+   *  (块间有 await, 事件循环能呼吸), 拼接+压缩+哈希全在 Worker 池里做。
+   *  Worker 不可用时回退主线程 (逐块喂 CompressionStream, 不拼接)。 */
+  async _gzipAndDigestChunks(chunks, onBytes) {
+    if (this.compressWorkers > 1 && typeof Worker !== 'undefined' && typeof crypto !== 'undefined' && crypto.subtle) {
+      const res = await this._poolGzipChunks(chunks);
+      if (res && res.compressed) {
+        const blob = new Blob([res.compressed]);
+        if (onBytes) onBytes(blob.size);
+        return { blob, digest: res.digest, size: blob.size };
+      }
+    }
+    // 回退: 主线程逐块喂 CompressionStream (不拼接, 避免整层 memcpy)
+    // 若 Worker 已收到 transfer 后报错, 块已被 detach (byteLength=0), 无法回退 -> 明确报错
+    for (const c of chunks) {
+      if (c.byteLength === 0) throw new Error('压缩 Worker 失败且原始数据已转移, 无法回退主线程, 请重试上传');
+    }
+    const cs = new CompressionStream('gzip');
+    const writer = cs.writable.getWriter();
+    const reader = cs.readable.getReader();
+    const hasher = new Sha256();
+    const parts = [];
+    let total = 0;
+    const consume = (async () => {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        hasher.update(value);
+        parts.push(value);
+        total += value.byteLength;
+        if (onBytes) onBytes(total);
+      }
+    })();
+    for (const c of chunks) {
+      await writer.write(new Uint8Array(c));
+    }
+    await writer.close();
+    await consume;
     const digest = `sha256:${hasher.hex()}`;
     const blob = new Blob(parts, { type: 'application/octet-stream' });
     return { blob, digest, size: total };
@@ -1816,6 +2022,39 @@ class _ByteStream {
     out.set(v);
     return out.buffer;
   }
+
+  /** 分块读满 n 字节, 返回独立 Uint8Array[] (每块 chunkSize, 可 transfer 给 Worker)。
+   *  与 takeBuffer 的区别: 按 chunkSize 切片、块间让出宏任务 (setTimeout 0),
+   *  事件循环能渲染/处理在途 fetch 响应 —— 避免整层一次性主线程 memcpy 冻住页面。
+   *  8MB/块: 单次主线程拷贝 ~10-30ms (低于 50ms 长任务阈值), 内存紧张时换页退化也更温和。
+   *  直接从 this.chunks 拷入输出缓冲 (单次拷贝), 不再经 _view (那会先拼一份再 set 一份 = 双倍拷贝)。
+   *  注意: 必须返回 Uint8Array (而非 ArrayBuffer) —— _poolGzipChunks 用 c.buffer
+   *  取底层 ArrayBuffer 做 transfer; ArrayBuffer 本身没有 .buffer, 会导致 transfer
+   *  列表非法、每次并行压缩都抛错 (历史 bug: 所有 "并行上传" 层失败)。 */
+  async takeChunked(n, chunkSize = 8 * 1024 * 1024) {
+    const out = [];
+    let remaining = n;
+    while (remaining > 0) {
+      const take = Math.min(remaining, chunkSize);
+      if (!(await this._ensure(take))) {
+        throw new Error(`Unexpected EOF: need ${n} bytes, got ${n - remaining + this.length}`);
+      }
+      const buf = new Uint8Array(take);
+      // 直接从 chunks 拷入 buf (单次拷贝; _ensure 已保证 length >= take)
+      let o = 0;
+      for (const c of this.chunks) {
+        if (o >= take) break;
+        const need = take - o;
+        if (c.byteLength <= need) { buf.set(c, o); o += c.byteLength; }
+        else { buf.set(c.subarray(0, need), o); o += need; }
+      }
+      this._drop(take);
+      out.push(buf);
+      remaining -= take;
+      if (remaining > 0) await new Promise((r) => setTimeout(r, 0)); // 让出事件循环
+    }
+    return out;
+  }
 }
 
 /**
@@ -1828,7 +2067,7 @@ class _BlobSink {
     this.name = name;
     this.knownDigest = knownDigest;
     this.contentType = contentType;
-    this.hasher = new Sha256();
+    this._hashWorker = null;
     this.buf = new Uint8Array(client.chunkSize);
     this.bufLen = 0;
     this.offset = 0;
@@ -1837,11 +2076,11 @@ class _BlobSink {
   }
 
   async start() {
+    this._hashWorker = new HashWorker();
     this.location = await this.client._initiateUpload(this.name);
   }
 
   async write(chunk) {
-    this.hasher.update(chunk);
     this.total += chunk.byteLength;
     let off = 0;
     while (off < chunk.byteLength) {
@@ -1857,6 +2096,8 @@ class _BlobSink {
     if (this.bufLen === 0) return;
     const start = this.offset;
     const end = start + this.bufLen;
+    // 哈希: 把即将上传的这块 (与上传字节完全一致, 顺序一致) 喂给后台 Worker, 主线程不碰
+    this._hashWorker.update(this.buf.subarray(0, this.bufLen));
     this.location = await this.client._patchChunkWithRetry(
       this.location, this.buf.subarray(0, this.bufLen), start, end, -1,
     );
@@ -1865,13 +2106,17 @@ class _BlobSink {
   }
 
   async finish() {
-    await this._flush();
-    const digest = `sha256:${this.hasher.hex()}`;
-    if (this.knownDigest && this.knownDigest !== digest) {
-      throw new Error(`Layer digest mismatch: expected ${this.knownDigest}, got ${digest}`);
+    try {
+      await this._flush();
+      const digest = `sha256:${await this._hashWorker.finish()}`;
+      if (this.knownDigest && this.knownDigest !== digest) {
+        throw new Error(`Layer digest mismatch: expected ${this.knownDigest}, got ${digest}`);
+      }
+      await this.client._putUpload(this.location, digest, null, this.contentType);
+      return { digest, size: this.total };
+    } finally {
+      this._hashWorker.terminate();
     }
-    await this.client._putUpload(this.location, digest, null, this.contentType);
-    return { digest, size: this.total };
   }
 }
 
@@ -1983,3 +2228,44 @@ Sha256.K = new Uint32Array([
   0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
 ]);
 Sha256._w = new Uint32Array(64);
+
+// ---------- 后台增量 SHA-256 (把主线程的 JS 哈希挪走) ----------
+// 串行大层路径 (_BlobSink / _compressLayerToBlob) 原来在主线程逐块算 JS SHA-256,
+// 占满主线程 → 页面卡 + 拖慢 fetch 管道。这里把哈希丢给 hash.worker.js:
+//   update(chunk)  拷贝一块 transfer 给 Worker (顺序累加)
+//   finish()       取回最终 hex
+// Worker 不可用时回退主线程 Sha256 (保证功能不丢)。
+class HashWorker {
+  constructor() {
+    this.id = Math.random().toString(36).slice(2);
+    this._fallback = null;
+    this._error = null;
+    try {
+      this.worker = new Worker(new URL('./hash.worker.js', import.meta.url), { type: 'module' });
+      this.worker.addEventListener('error', () => { this._error = new Error('hash worker error'); });
+    } catch (err) {
+      this.worker = null;
+      this._fallback = new Sha256(); // Worker API 不可用 -> 主线程回退
+    }
+  }
+  update(chunk) {
+    if (this._fallback) { this._fallback.update(chunk); return; }
+    const copy = new Uint8Array(chunk); // 独立副本, transfer 后主线程不再持有
+    this.worker.postMessage({ id: this.id, data: copy.buffer }, [copy.buffer]);
+  }
+  finish() {
+    if (this._fallback) return Promise.resolve(this._fallback.hex());
+    if (this._error) return Promise.reject(this._error);
+    return new Promise((resolve, reject) => {
+      const onMsg = (e) => {
+        if (e.data.id !== this.id) return;
+        this.worker.removeEventListener('message', onMsg);
+        resolve(e.data.hex);
+      };
+      this.worker.addEventListener('message', onMsg);
+      this.worker.postMessage({ id: this.id, finish: true });
+      if (this._error) { this.worker.removeEventListener('message', onMsg); reject(this._error); }
+    });
+  }
+  terminate() { if (this.worker) { try { this.worker.terminate(); } catch {} } }
+}
